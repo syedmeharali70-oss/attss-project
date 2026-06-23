@@ -1,0 +1,778 @@
+// ============================================================
+//  AUTSS — Automated University Timetable Scheduling System
+//  Prisma Schema  ·  Version 2.1 (V2 base + approved additions)
+//
+//  Base: V2.0, kept stable and unchanged except for the four
+//  approved additions below. No structural rework, no renaming,
+//  no enum-casing changes, no CourseSessionRule changes.
+//
+//  Changes from V2.0:
+//    1. User.name added (String, required) -- users register
+//       into the system, so a display name is needed.
+//    2. Building model introduced. Room.building (String?) is
+//       replaced by Room.buildingId (FK to Building.id). The
+//       unique constraint on Room moves from
+//       [roomNumber, building] to [buildingId, roomNumber].
+//       Building is intentionally minimal: id, name, code, and
+//       the required rooms back-relation. No floorCount or any
+//       other field, per explicit instruction to keep this FYP
+//       schema minimal and focused.
+//    3. Section.shift added (enum MORNING/EVENING, default
+//       MORNING). This is a plain admin-settable field with NO
+//       backend logic or DB constraint tying shift to section
+//       label -- the "mostly morning, one evening section"
+//       pattern is a UI default to be implemented in the
+//       section creation form, not a schema or backend rule.
+//    4. Course.requiredEquipment (String?) and
+//       Course.maxStudentsPerSession (Int, default 60) added,
+//       so the future scheduling algorithm can match a course's
+//       room requirements against Room/RoomEquipment, not just
+//       courseType.
+//
+//  Everything else -- model names, field names, PK style
+//  (e.g. facultyId/courseId), lowercase enum values, the
+//  CourseSessionRule lookup-table approach for weekly session
+//  structure -- is unchanged from V2.0.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum Role {
+  admin
+  faculty
+  student
+}
+
+enum FacultyType {
+  permanent
+  visiting
+  contractual
+}
+
+enum RoomType {
+  lecture_hall
+  lab
+  seminar_room
+  auditorium
+}
+
+enum CourseType {
+  pure_theory
+  hybrid
+  pure_practical
+  short_course
+}
+
+enum EntryType {
+  theory
+  lab
+  tutorial
+}
+
+enum RoomTypeRequired {
+  lecture_hall
+  lab
+  seminar_room
+  any
+}
+
+enum DayOfWeek {
+  Monday
+  Tuesday
+  Wednesday
+  Thursday
+  Friday
+  Saturday
+}
+
+// ── NEW (change 3) ──────────────────────────────────────────
+enum Shift {
+  MORNING
+  EVENING
+}
+// ─────────────────────────────────────────────────────────────
+
+enum AvailabilityType {
+  preferred
+  available
+  unavailable
+}
+
+enum SessionStatus {
+  pending
+  running
+  completed
+  failed
+  published
+}
+
+enum ViolationSeverity {
+  hard
+  soft
+}
+
+// ============================================================
+// 1. USER  ── MODIFIED (change 1) ───────────────────────────
+//  Added: name field
+// ============================================================
+
+model User {
+  userId       Int      @id @default(autoincrement()) @map("user_id")
+  // ── NEW ───────────────────────────────────────────────────
+  name         String   @db.VarChar(120)
+  // ─────────────────────────────────────────────────────────
+  email        String   @unique @db.VarChar(180)
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  role         Role
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  faculty             Faculty?
+  triggeredSessions   SchedulingSession[]  @relation("TriggeredBy")
+  publishedTimetables PublishedTimetable[] @relation("PublishedBy")
+
+  @@map("users")
+}
+
+// ============================================================
+// 2. DEPARTMENT
+// ============================================================
+
+model Department {
+  departmentId Int      @id @default(autoincrement()) @map("department_id")
+  name         String   @db.VarChar(120)
+  code         String   @unique @db.VarChar(20)
+  hodFacultyId Int?     @map("hod_faculty_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  hodFaculty         Faculty?            @relation("HodDepartment", fields: [hodFacultyId], references: [facultyId])
+  facultyDepartments FacultyDepartment[]
+  programs           Program[]
+  courses            Course[]
+
+  @@map("departments")
+}
+
+// ============================================================
+// 3. FACULTY
+// ============================================================
+
+model Faculty {
+  facultyId      Int         @id @default(autoincrement()) @map("faculty_id")
+  userId         Int         @unique @map("user_id")
+  employeeCode   String      @unique @map("employee_code") @db.VarChar(30)
+  fullName       String      @map("full_name") @db.VarChar(120)
+  designation    String?     @db.VarChar(80)
+  // Base workload ceiling — overridden by FacultyWorkloadPolicy when set
+  maxWeeklyHours Int         @default(12) @map("max_weekly_hours") @db.TinyInt
+  facultyType    FacultyType @default(permanent) @map("faculty_type")
+  isActive       Boolean     @default(true) @map("is_active")
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  // Relations
+  user                     User                      @relation(fields: [userId], references: [userId])
+  hodOfDepartments         Department[]              @relation("HodDepartment")
+  facultyDepartments       FacultyDepartment[]
+  courseExpertise          FacultyCourseExpertise[]
+  availability             FacultyAvailability[]
+  timetableEntries         TimetableEntry[]
+  timetableStaging         TimetableStaging[]
+  sectionCourseAssignments SectionCourseAssignment[]
+  workloadPolicy           FacultyWorkloadPolicy?
+
+  @@map("faculty")
+}
+
+// ============================================================
+// FACULTY_WORKLOAD_POLICY  (1-to-1 with Faculty)
+//
+//  Stores per-faculty scheduling constraints consumed by the
+//  GA fitness function. One row per faculty member.
+//
+//  Field behaviour by faculty type:
+//
+//  permanent:
+//    maxWeeklyHours    — optional override; falls back to Faculty.maxWeeklyHours
+//    maxCoursesPerSem  — null = no cap (full workload allowed)
+//    contractStart     — null (permanent staff; no fixed-term contract)
+//    contractEnd       — null
+//
+//  visiting:
+//    maxWeeklyHours    — typically low (e.g. 6); required in practice
+//    maxCoursesPerSem  — typically 1-2; set per-person
+//    contractStart     — start of visiting period
+//    contractEnd       — end of visiting period; algorithm skips if past term end
+//
+//  contractual:
+//    maxWeeklyHours    — defined by contract
+//    maxCoursesPerSem  — optional cap
+//    contractStart     — required
+//    contractEnd       — nullable (rolling contracts)
+//    contractRef       — reference number / document ID for admin records
+// ============================================================
+
+model FacultyWorkloadPolicy {
+  policyId          Int       @id @default(autoincrement()) @map("policy_id")
+  facultyId         Int       @unique @map("faculty_id")
+
+  // Overrides Faculty.maxWeeklyHours when not null
+  maxWeeklyHours    Int?      @map("max_weekly_hours") @db.TinyInt
+
+  // null = no course cap (used for permanent faculty)
+  maxCoursesPerSem  Int?      @map("max_courses_per_sem") @db.TinyInt
+
+  // Contract date window — required for visiting/contractual, null for permanent
+  contractStart     DateTime? @map("contract_start") @db.Date
+  contractEnd       DateTime? @map("contract_end") @db.Date
+
+  // Optional reference for admin use (e.g. contract document ID)
+  contractRef       String?   @map("contract_ref") @db.VarChar(100)
+
+  // Free-text notes visible to admin (e.g. "Available Mon-Wed only this term")
+  notes             String?   @db.VarChar(500)
+
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  // Relations
+  faculty Faculty @relation(fields: [facultyId], references: [facultyId])
+
+  @@index([facultyId], map: "ix_fwp_faculty")
+  @@map("faculty_workload_policies")
+}
+
+// ============================================================
+// 4. FACULTY_DEPARTMENT  (junction)
+// ============================================================
+
+model FacultyDepartment {
+  facultyId    Int       @map("faculty_id")
+  departmentId Int       @map("department_id")
+  isPrimary    Boolean   @default(false) @map("is_primary")
+  joinedAt     DateTime? @map("joined_at") @db.Date
+
+  faculty    Faculty    @relation(fields: [facultyId], references: [facultyId])
+  department Department @relation(fields: [departmentId], references: [departmentId])
+
+  @@id([facultyId, departmentId])
+  @@index([departmentId], map: "ix_fd_department")
+  @@index([facultyId, isPrimary], map: "ix_fd_primary")
+  @@map("faculty_departments")
+}
+
+// ============================================================
+// NEW — BUILDING  (change 2)
+//  Intentionally minimal: id, name, code, and the rooms
+//  back-relation only. No floorCount or other fields.
+// ============================================================
+
+model Building {
+  buildingId Int    @id @default(autoincrement()) @map("building_id")
+  name       String @db.VarChar(120)
+  code       String @unique @db.VarChar(20)
+
+  // Relations
+  rooms Room[]
+
+  @@map("buildings")
+}
+
+// ============================================================
+// 5. ROOM  ── MODIFIED (change 2) ───────────────────────────
+//  building (String?) replaced by buildingId (FK to Building).
+//  Unique constraint moves from [roomNumber, building] to
+//  [buildingId, roomNumber].
+// ============================================================
+
+model Room {
+  roomId     Int      @id @default(autoincrement()) @map("room_id")
+  roomNumber String   @map("room_number") @db.VarChar(20)
+  // ── CHANGED: was `building String?` ─────────────────────────
+  buildingId Int      @map("building_id")
+  // ─────────────────────────────────────────────────────────
+  roomType   RoomType @default(lecture_hall) @map("room_type")
+  capacity   Int      @db.SmallInt
+  isActive   Boolean  @default(true) @map("is_active")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  building                  Building                  @relation(fields: [buildingId], references: [buildingId])
+  equipment                 RoomEquipment[]
+  timetableEntries          TimetableEntry[]
+  timetableStaging          TimetableStaging[]
+  sectionCourseAssignments  SectionCourseAssignment[]
+
+  @@unique([buildingId, roomNumber], map: "uq_room_number_building")
+  @@index([roomType, isActive], map: "ix_rooms_type_active")
+  @@map("rooms")
+}
+
+// ============================================================
+// 6. ROOM_EQUIPMENT
+// ============================================================
+
+model RoomEquipment {
+  equipmentId   Int    @id @default(autoincrement()) @map("equipment_id")
+  roomId        Int    @map("room_id")
+  equipmentName String @map("equipment_name") @db.VarChar(100)
+  quantity      Int    @default(1) @db.SmallInt
+
+  room Room @relation(fields: [roomId], references: [roomId])
+
+  @@unique([roomId, equipmentName], map: "uq_room_equip")
+  @@map("room_equipment")
+}
+
+// ============================================================
+// 7. PROGRAM
+// ============================================================
+
+model Program {
+  programId      Int      @id @default(autoincrement()) @map("program_id")
+  departmentId   Int      @map("department_id")
+  name           String   @db.VarChar(120)
+  code           String   @unique @db.VarChar(20)
+  totalSemesters Int      @default(8) @map("total_semesters") @db.TinyInt
+  isActive       Boolean  @default(true) @map("is_active")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  department Department  @relation(fields: [departmentId], references: [departmentId])
+  curricula  Curriculum[]
+
+  @@index([departmentId], map: "ix_program_dept")
+  @@map("programs")
+}
+
+// ============================================================
+// 8. CURRICULUM
+// ============================================================
+
+model Curriculum {
+  curriculumId  Int       @id @default(autoincrement()) @map("curriculum_id")
+  programId     Int       @map("program_id")
+  versionLabel  String    @map("version_label") @db.VarChar(40)
+  effectiveFrom DateTime? @map("effective_from") @db.Date
+  isActive      Boolean   @default(true) @map("is_active")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  program           Program           @relation(fields: [programId], references: [programId])
+  curriculumCourses CurriculumCourse[]
+  sections          Section[]
+
+  @@unique([programId, versionLabel], map: "uq_curriculum_version")
+  @@map("curricula")
+}
+
+// ============================================================
+// 9. COURSE  ── MODIFIED (change 4) ─────────────────────────
+//  Added: requiredEquipment, maxStudentsPerSession
+// ============================================================
+
+model Course {
+  courseId     Int        @id @default(autoincrement()) @map("course_id")
+  departmentId Int        @map("department_id")
+  code         String     @unique @db.VarChar(20)
+  name         String     @db.VarChar(150)
+  creditTheory Int        @default(3) @map("credit_theory") @db.TinyInt
+  creditLab    Int        @default(0) @map("credit_lab") @db.TinyInt
+  courseType   CourseType @default(pure_theory) @map("course_type")
+  // ── NEW ───────────────────────────────────────────────────
+  requiredEquipment     String? @map("required_equipment") @db.VarChar(255)
+  maxStudentsPerSession Int     @default(60) @map("max_students_per_session")
+  // ─────────────────────────────────────────────────────────
+  isActive     Boolean    @default(true) @map("is_active")
+  createdAt    DateTime   @default(now()) @map("created_at")
+  updatedAt    DateTime   @updatedAt @map("updated_at")
+
+  department               Department               @relation(fields: [departmentId], references: [departmentId])
+  prerequisites            CoursePrerequisite[]     @relation("CoursePrerequisites")
+  prerequisiteFor          CoursePrerequisite[]     @relation("PrerequisiteFor")
+  curriculumCourses        CurriculumCourse[]
+  facultyExpertise         FacultyCourseExpertise[]
+  timetableEntries         TimetableEntry[]
+  timetableStaging         TimetableStaging[]
+  sectionCourseAssignments SectionCourseAssignment[]
+
+  @@index([departmentId], map: "ix_course_dept")
+  @@index([courseType], map: "ix_course_type")
+  @@map("courses")
+}
+
+// ============================================================
+// 10. COURSE_SESSION_RULE
+// ============================================================
+
+model CourseSessionRule {
+  ruleId           Int              @id @default(autoincrement()) @map("rule_id")
+  courseType       CourseType       @map("course_type")
+  creditTheory     Int              @map("credit_theory") @db.TinyInt
+  creditLab        Int              @map("credit_lab") @db.TinyInt
+  entryType        EntryType        @map("entry_type")
+  sessionsPerWeek  Int              @map("sessions_per_week") @db.TinyInt
+  durationMins     Int              @map("duration_mins") @db.SmallInt
+  roomTypeRequired RoomTypeRequired @default(any) @map("room_type_required")
+  notes            String?          @db.VarChar(255)
+
+  @@unique([courseType, creditTheory, creditLab, entryType], map: "uq_rule")
+  @@map("course_session_rules")
+}
+
+// ============================================================
+// 11. COURSE_PREREQUISITE
+// ============================================================
+
+model CoursePrerequisite {
+  courseId             Int @map("course_id")
+  prerequisiteCourseId Int @map("prerequisite_course_id")
+
+  course             Course @relation("CoursePrerequisites", fields: [courseId], references: [courseId])
+  prerequisiteCourse Course @relation("PrerequisiteFor", fields: [prerequisiteCourseId], references: [courseId])
+
+  @@id([courseId, prerequisiteCourseId])
+  @@map("course_prerequisites")
+}
+
+// ============================================================
+// 12. CURRICULUM_COURSE
+// ============================================================
+
+model CurriculumCourse {
+  curriculumId   Int     @map("curriculum_id")
+  courseId       Int     @map("course_id")
+  semesterNumber Int     @map("semester_number") @db.TinyInt
+  isElective     Boolean @default(false) @map("is_elective")
+
+  curriculum Curriculum @relation(fields: [curriculumId], references: [curriculumId])
+  course     Course     @relation(fields: [courseId], references: [courseId])
+
+  @@id([curriculumId, courseId])
+  @@index([curriculumId, semesterNumber], map: "ix_cc_semester")
+  @@map("curriculum_courses")
+}
+
+// ============================================================
+// 13. FACULTY_COURSE_EXPERTISE
+// ============================================================
+
+model FacultyCourseExpertise {
+  facultyId Int @map("faculty_id")
+  courseId  Int @map("course_id")
+
+  faculty Faculty @relation(fields: [facultyId], references: [facultyId])
+  course  Course  @relation(fields: [courseId], references: [courseId])
+
+  @@id([facultyId, courseId])
+  @@index([courseId], map: "ix_fce_course")
+  @@map("faculty_course_expertise")
+}
+
+// ============================================================
+// 14. SECTION  ── MODIFIED (change 3) ───────────────────────
+//  Added: shift
+// ============================================================
+
+model Section {
+  sectionId       Int      @id @default(autoincrement()) @map("section_id")
+  curriculumId    Int      @map("curriculum_id")
+  semesterNumber  Int      @map("semester_number") @db.TinyInt
+  sectionLabel    String   @map("section_label") @db.VarChar(10)
+  enrollmentCount Int      @default(0) @map("enrollment_count") @db.SmallInt
+  // ── NEW ───────────────────────────────────────────────────
+  // Plain admin-settable field. No backend logic or DB
+  // constraint ties this to sectionLabel -- defaulting to
+  // MORNING in the section creation form UI is the recommended
+  // convenience, not a schema-enforced rule.
+  shift           Shift    @default(MORNING)
+  // ─────────────────────────────────────────────────────────
+  isActive        Boolean  @default(true) @map("is_active")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  curriculum               Curriculum               @relation(fields: [curriculumId], references: [curriculumId])
+  timetableEntries         TimetableEntry[]
+  timetableStaging         TimetableStaging[]
+  sectionCourseAssignments SectionCourseAssignment[]
+
+  @@unique([curriculumId, semesterNumber, sectionLabel], map: "uq_section")
+  @@index([curriculumId, semesterNumber], map: "ix_section_semester")
+  @@map("sections")
+}
+
+// ============================================================
+// 15. TIME_SLOT
+// ============================================================
+
+model TimeSlot {
+  slotId       Int       @id @default(autoincrement()) @map("slot_id")
+  dayOfWeek    DayOfWeek @map("day_of_week")
+  startTime    DateTime  @map("start_time") @db.Time(0)
+  endTime      DateTime  @map("end_time") @db.Time(0)
+  slotLabel    String    @map("slot_label") @db.VarChar(40)
+  durationMins Int       @map("duration_mins") @db.SmallInt
+  isActive     Boolean   @default(true) @map("is_active")
+
+  facultyAvailability FacultyAvailability[]
+  timetableEntries    TimetableEntry[]
+  timetableStaging    TimetableStaging[]
+
+  @@unique([dayOfWeek, startTime], map: "uq_slot_day_time")
+  @@index([dayOfWeek], map: "ix_slot_day")
+  @@map("time_slots")
+}
+
+// ============================================================
+// 16. FACULTY_AVAILABILITY
+// ============================================================
+
+model FacultyAvailability {
+  facultyId        Int              @map("faculty_id")
+  slotId           Int              @map("slot_id")
+  availabilityType AvailabilityType @default(available) @map("availability_type")
+
+  faculty  Faculty  @relation(fields: [facultyId], references: [facultyId])
+  timeSlot TimeSlot @relation(fields: [slotId], references: [slotId])
+
+  @@id([facultyId, slotId])
+  @@index([slotId], map: "ix_fa_slot")
+  @@map("faculty_availability")
+}
+
+// ============================================================
+// 17. ACADEMIC_TERM
+// ============================================================
+
+model AcademicTerm {
+  termId    Int      @id @default(autoincrement()) @map("term_id")
+  label     String   @unique @db.VarChar(40)
+  startDate DateTime @map("start_date") @db.Date
+  endDate   DateTime @map("end_date") @db.Date
+  isCurrent Boolean  @default(false) @map("is_current")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  schedulingSessions  SchedulingSession[]
+  publishedTimetables PublishedTimetable[]
+
+  @@map("academic_terms")
+}
+
+// ============================================================
+// 18. SCHEDULING_SESSION
+// ============================================================
+
+model SchedulingSession {
+  sessionId       Int           @id @default(autoincrement()) @map("session_id")
+  termId          Int           @map("term_id")
+  triggeredBy     Int           @map("triggered_by")
+  status          SessionStatus @default(pending)
+  algorithm       String        @default("GA") @db.VarChar(40)
+  fitnessScore    Float?        @map("fitness_score")
+  hardViolations  Int           @default(0) @map("hard_violations") @db.SmallInt
+  softViolations  Int           @default(0) @map("soft_violations") @db.SmallInt
+  generationCount Int?          @map("generation_count")
+  startedAt       DateTime?     @map("started_at")
+  finishedAt      DateTime?     @map("finished_at")
+  createdAt       DateTime      @default(now()) @map("created_at")
+
+  term                     AcademicTerm              @relation(fields: [termId], references: [termId])
+  triggeredByUser          User                      @relation("TriggeredBy", fields: [triggeredBy], references: [userId])
+  softConstraintConfigs    SoftConstraintConfig[]
+  sectionCourseAssignments SectionCourseAssignment[]
+  timetableStaging         TimetableStaging[]
+  timetableEntries         TimetableEntry[]
+  constraintViolations     ConstraintViolation[]
+  publishedTimetable       PublishedTimetable?
+
+  @@index([termId], map: "ix_ss_term")
+  @@index([status], map: "ix_ss_status")
+  @@map("scheduling_sessions")
+}
+
+// ============================================================
+// 19. SOFT_CONSTRAINT_CONFIG
+// ============================================================
+
+model SoftConstraintConfig {
+  configId       Int      @id @default(autoincrement()) @map("config_id")
+  sessionId      Int?     @map("session_id")
+  constraintName String   @map("constraint_name") @db.VarChar(80)
+  weight         Decimal  @default(1.00) @db.Decimal(5, 2)
+  description    String?  @db.VarChar(255)
+  isActive       Boolean  @default(true) @map("is_active")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  session SchedulingSession? @relation(fields: [sessionId], references: [sessionId])
+
+  @@unique([sessionId, constraintName], map: "uq_scc")
+  @@index([sessionId], map: "ix_scc_session")
+  @@map("soft_constraint_config")
+}
+
+// ============================================================
+// 20. SECTION_COURSE_ASSIGNMENT
+// ============================================================
+
+model SectionCourseAssignment {
+  assignmentId        Int      @id @default(autoincrement()) @map("assignment_id")
+  sessionId           Int      @map("session_id")
+  sectionId           Int      @map("section_id")
+  courseId            Int      @map("course_id")
+  facultyId           Int?     @map("faculty_id")
+  roomId              Int?     @map("room_id")
+  isElective          Boolean  @default(false) @map("is_elective")
+  isRepeat            Boolean  @default(false) @map("is_repeat")
+  // Set to false by admin to override workload policy for this
+  // specific assignment (e.g. permanent faculty taking extra load)
+  respectsFacultyPolicy Boolean @default(true) @map("respects_faculty_policy")
+  overrideNotes       String?  @map("override_notes") @db.VarChar(255)
+  createdAt           DateTime @default(now()) @map("created_at")
+
+  session SchedulingSession @relation(fields: [sessionId], references: [sessionId])
+  section Section           @relation(fields: [sectionId], references: [sectionId])
+  course  Course            @relation(fields: [courseId], references: [courseId])
+  faculty Faculty?          @relation(fields: [facultyId], references: [facultyId])
+  room    Room?             @relation(fields: [roomId], references: [roomId])
+
+  @@unique([sessionId, sectionId, courseId], map: "uq_sca")
+  @@index([sessionId], map: "ix_sca_session")
+  @@index([sectionId], map: "ix_sca_section")
+  @@index([courseId], map: "ix_sca_course")
+  @@index([facultyId], map: "ix_sca_faculty")
+  @@map("section_course_assignments")
+}
+
+// ============================================================
+// 21. TIMETABLE_STAGING
+// ============================================================
+
+model TimetableStaging {
+  rowId      Int       @id @default(autoincrement()) @map("row_id")
+  sessionId  Int       @map("session_id")
+  generation Int       @default(0)
+  chromosome Int       @default(0)
+  sectionId  Int       @map("section_id")
+  courseId   Int       @map("course_id")
+  facultyId  Int       @map("faculty_id")
+  roomId     Int       @map("room_id")
+  slotId     Int       @map("slot_id")
+  entryType  EntryType @default(theory) @map("entry_type")
+  fitness    Float?
+
+  session SchedulingSession @relation(fields: [sessionId], references: [sessionId])
+  section Section           @relation(fields: [sectionId], references: [sectionId])
+  course  Course            @relation(fields: [courseId], references: [courseId])
+  faculty Faculty           @relation(fields: [facultyId], references: [facultyId])
+  room    Room              @relation(fields: [roomId], references: [roomId])
+  slot    TimeSlot          @relation(fields: [slotId], references: [slotId])
+
+  @@index([sessionId, generation, chromosome], map: "ix_stg_session_gen")
+  @@index([sessionId, fitness], map: "ix_stg_best")
+  @@map("timetable_staging")
+}
+
+// ============================================================
+// 22. TIMETABLE_ENTRY
+// ============================================================
+
+model TimetableEntry {
+  entryId    Int       @id @default(autoincrement()) @map("entry_id")
+  sessionId  Int       @map("session_id")
+  sectionId  Int       @map("section_id")
+  courseId   Int       @map("course_id")
+  facultyId  Int       @map("faculty_id")
+  roomId     Int       @map("room_id")
+  slotId     Int       @map("slot_id")
+  entryType  EntryType @default(theory) @map("entry_type")
+  isOverride Boolean   @default(false) @map("is_override")
+
+  session              SchedulingSession    @relation(fields: [sessionId], references: [sessionId])
+  section              Section              @relation(fields: [sectionId], references: [sectionId])
+  course               Course               @relation(fields: [courseId], references: [courseId])
+  faculty              Faculty              @relation(fields: [facultyId], references: [facultyId])
+  room                 Room                 @relation(fields: [roomId], references: [roomId])
+  slot                 TimeSlot             @relation(fields: [slotId], references: [slotId])
+  constraintViolations ConstraintViolation[]
+
+  @@unique([sessionId, facultyId, slotId], map: "uq_faculty_slot")
+  @@unique([sessionId, roomId, slotId],    map: "uq_room_slot")
+  @@unique([sessionId, sectionId, slotId], map: "uq_section_slot")
+  @@index([sessionId],                     map: "ix_te_session")
+  @@index([sessionId, facultyId, slotId],  map: "ix_te_faculty")
+  @@index([sessionId, roomId, slotId],     map: "ix_te_room")
+  @@index([sessionId, sectionId, slotId],  map: "ix_te_section")
+  @@map("timetable_entries")
+}
+
+// ============================================================
+// 23. CONSTRAINT_VIOLATION
+// ============================================================
+
+model ConstraintViolation {
+  violationId   Int               @id @default(autoincrement()) @map("violation_id")
+  sessionId     Int               @map("session_id")
+  entryId       Int?              @map("entry_id")
+  severity      ViolationSeverity
+  violationType String            @map("violation_type") @db.VarChar(80)
+  description   String?           @db.Text
+  createdAt     DateTime          @default(now()) @map("created_at")
+
+  session SchedulingSession @relation(fields: [sessionId], references: [sessionId])
+  entry   TimetableEntry?   @relation(fields: [entryId], references: [entryId])
+
+  @@index([sessionId],           map: "ix_cv_session")
+  @@index([sessionId, severity], map: "ix_cv_severity")
+  @@map("constraint_violations")
+}
+
+// ============================================================
+// 24. PUBLISHED_TIMETABLE
+// ============================================================
+
+model PublishedTimetable {
+  publishId   Int      @id @default(autoincrement()) @map("publish_id")
+  sessionId   Int      @unique @map("session_id")
+  termId      Int      @unique @map("term_id")
+  publishedBy Int      @map("published_by")
+  publishedAt DateTime @default(now()) @map("published_at")
+  notes       String?  @db.VarChar(500)
+
+  session         SchedulingSession @relation(fields: [sessionId], references: [sessionId])
+  term            AcademicTerm      @relation(fields: [termId], references: [termId])
+  publishedByUser User              @relation("PublishedBy", fields: [publishedBy], references: [userId])
+
+  @@map("published_timetables")
+}
+
+// ============================================================
+// 25. CONSTRAINT_VIOLATION_ARCHIVE  (cold archive — no relations)
+// ============================================================
+
+model ConstraintViolationArchive {
+  violationId   Int               @id @map("violation_id")
+  sessionId     Int               @map("session_id")
+  entryId       Int?              @map("entry_id")
+  severity      ViolationSeverity
+  violationType String            @map("violation_type") @db.VarChar(80)
+  description   String?           @db.Text
+  createdAt     DateTime          @map("created_at")
+  archivedAt    DateTime          @default(now()) @map("archived_at")
+
+  @@index([sessionId], map: "ix_cva_session")
+  @@map("constraint_violations_archive")
+}
