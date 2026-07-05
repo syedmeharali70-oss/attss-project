@@ -1,0 +1,102 @@
+Folder PATH listing
+Volume serial number is 00000241 8E6E:7BF0
+C:\AUTTSS\SRC
+|   middleware.ts
+|   
++---app
+|   |   favicon.ico
+|   |   globals.css
+|   |   layout.tsx
+|   |   
+|   +---(auth)
+|   |   \---login
+|   |           page.tsx
+|   |           
+|   +---(dashboard)
+|   |   |   layout.tsx
+|   |   |   
+|   |   +---buildings
+|   |   |       page.tsx
+|   |   |       
+|   |   +---courses
+|   |   |       page.tsx
+|   |   |       
+|   |   +---dashboard
+|   |   |       page.tsx
+|   |   |       
+|   |   +---faculty
+|   |   |       page.tsx
+|   |   |       
+|   |   +---register
+|   |   |       page.tsx
+|   |   |       
+|   |   +---rooms
+|   |   |       page.tsx
+|   |   |       
+|   |   \---sections
+|   |           page.tsx
+|   |           
+|   \---api
+|       +---admin
+|       |   \---test
+|       |           route.ts
+|       |           
+|       +---auth
+|       |   +---login
+|       |   |       route.ts
+|       |   |       
+|       |   +---logout
+|       |   +---me
+|       |   \---register
+|       |           route.ts
+|       |           
+|       +---buildings
+|       |       route.ts
+|       |       
+|       +---courses
+|       |       route.ts
+|       |       
+|       +---faculty
+|       |       route.ts
+|       |       
+|       +---faculty-courses
+|       |       route.ts
+|       |       
+|       +---rooms
+|       |       route.ts
+|       |       
+|       +---section-courses
+|       |       route.ts
+|       |       
+|       +---sections
+|       |       route.ts
+|       |       
+|       +---seed
+|       |       route.ts
+|       |       
+|       \---test-db
+|               route.ts
+|               
++---components
+|   +---buildings
+|   |       BuildingFormModal.tsx
+|   |       
+|   +---courses
+|   |       CourseFormModal.tsx
+|   |       
+|   +---faculty
+|   |       FacultyFormModal.tsx
+|   |       
+|   +---rooms
+|   |       RoomFormModal.tsx
+|   |       
+|   \---sections
+|           SectionFormModal.tsx
+|           
+\---lib
+        auth.ts
+        get-user.ts
+        prisma.ts
+        rate-limiter.ts
+        validation.ts
+        

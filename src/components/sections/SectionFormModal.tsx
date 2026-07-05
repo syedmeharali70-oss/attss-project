@@ -1,102 +1,196 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { X, Loader2, Plus } from "lucide-react";
+import React, { useState, useEffect, useRef } from "react";
+import { X, Loader2, Plus, AlertCircle } from "lucide-react";
 
-interface SectionFormModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-  onSuccess: () => void;
-  sectionToEdit?: any;
+interface CurriculumOption {
+  curriculumId:  number;
+  versionLabel:  string;
+  isActive:      boolean;
+  program?: {
+    name:           string;
+    code:           string;
+    totalSemesters: number;
+  };
 }
 
-export default function SectionFormModal({ isOpen, onClose, onSuccess, sectionToEdit }: SectionFormModalProps) {
+interface Section {
+  sectionId:      number;
+  curriculumId:   number;
+  semesterNumber: number;
+  sectionLabel:   string;
+  enrollmentCount: number;
+  shift:          "MORNING" | "EVENING";
+  isActive:       boolean;
+  curriculum?: {
+    curriculumId: number;
+    versionLabel: string;
+    program?: { name: string; code: string; totalSemesters: number };
+  };
+}
+
+interface SectionFormModalProps {
+  isOpen:        boolean;
+  onClose:       () => void;
+  onSuccess:     () => void;
+  sectionToEdit?: Section | null;
+}
+
+export default function SectionFormModal({
+  isOpen,
+  onClose,
+  onSuccess,
+  sectionToEdit,
+}: SectionFormModalProps) {
   const [formData, setFormData] = useState({
-    sectionName: "",
-    program: "",
-    semester: 1,
-    strength: 50,
-    shift: "MORNING"
+    curriculumId:   0,
+    semesterNumber: 1,
+    sectionLabel:   "",
+    enrollmentCount: 30,
+    shift:          "MORNING" as "MORNING" | "EVENING",
   });
 
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [curricula,        setCurricula]        = useState<CurriculumOption[]>([]);
+  const [curriculaLoading, setCurriculaLoading] = useState(false);
+  const [curriculaError,   setCurriculaError]   = useState<string | null>(null);
+  const [submitting,       setSubmitting]       = useState(false);
+  const [error,            setError]            = useState<string | null>(null);
 
-  // Sync or reset data when modal open status changes or edit mode triggers
+  const submitLockRef = useRef(false);
+
+  // Derive totalSemesters from the selected curriculum to build the semester dropdown
+  const selectedCurriculum = curricula.find((c) => c.curriculumId === formData.curriculumId);
+  const totalSemesters     = selectedCurriculum?.program?.totalSemesters ?? 12;
+  const semesterOptions    = Array.from({ length: totalSemesters }, (_, i) => i + 1);
+
+  // Fetch only ACTIVE curricula — matches CurriculumCourse's precedent
+  useEffect(() => {
+    if (!isOpen) return;
+
+    setCurriculaLoading(true);
+    setCurriculaError(null);
+
+    const controller = new AbortController();
+    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
+    const token = match ? match[2] : "";
+    const role  = localStorage.getItem("role") || "ADMIN";
+
+    fetch("/api/curricula?isActive=true", {
+      headers: { Authorization: `Bearer ${token}`, "x-user-role": role },
+      signal: controller.signal,
+    })
+      .then((r) => r.json())
+      .then((res) => {
+        if (res.success && Array.isArray(res.data)) {
+          setCurricula(res.data);
+        } else {
+          setCurriculaError(res.message || "Failed to load curricula.");
+        }
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        setCurriculaError("Network error while loading curricula.");
+      })
+      .finally(() => setCurriculaLoading(false));
+
+    return () => controller.abort();
+  }, [isOpen]);
+
+  // Sync form on edit/open
   useEffect(() => {
     if (sectionToEdit) {
       setFormData({
-        sectionName: sectionToEdit.sectionName || "",
-        program: sectionToEdit.program || "",
-        semester: Number(sectionToEdit.semester) || 1,
-        strength: Number(sectionToEdit.strength) || 50,
-        shift: sectionToEdit.shift || "MORNING"
+        curriculumId:    sectionToEdit.curriculumId,
+        semesterNumber:  sectionToEdit.semesterNumber,
+        sectionLabel:    sectionToEdit.sectionLabel,
+        enrollmentCount: sectionToEdit.enrollmentCount,
+        shift:           sectionToEdit.shift,
       });
     } else {
       setFormData({
-        sectionName: "",
-        program: "",
-        semester: 1,
-        strength: 50,
-        shift: "MORNING"
+        curriculumId: 0, semesterNumber: 1, sectionLabel: "",
+        enrollmentCount: 30, shift: "MORNING",
       });
     }
+    setError(null);
   }, [sectionToEdit, isOpen]);
+
+  // Reset semesterNumber to 1 if it would exceed the new curriculum's totalSemesters
+  const handleCurriculumChange = (id: number) => {
+    const selected = curricula.find((c) => c.curriculumId === id);
+    const maxSem   = selected?.program?.totalSemesters ?? 12;
+    setFormData((prev) => ({
+      ...prev,
+      curriculumId:   id,
+      semesterNumber: prev.semesterNumber > maxSem ? 1 : prev.semesterNumber,
+    }));
+  };
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
+
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
+    setSubmitting(true);
     setError(null);
 
-    const url = sectionToEdit ? `/api/sections?id=${sectionToEdit.id}` : "/api/sections";
+    if (!formData.curriculumId) {
+      setError("Please select a curriculum.");
+      setSubmitting(false);
+      submitLockRef.current = false;
+      return;
+    }
+
+    const url    = sectionToEdit ? `/api/sections?id=${sectionToEdit.sectionId}` : "/api/sections";
     const method = sectionToEdit ? "PUT" : "POST";
 
     try {
       const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
       const token = match ? match[2] : "";
-      const role = localStorage.getItem("role") || "ADMIN";
+      const role  = localStorage.getItem("role") || "ADMIN";
 
       const payload = {
-        sectionName: formData.sectionName.trim().toUpperCase(),
-        program: formData.program.trim().toUpperCase(),
-        semester: Number(formData.semester),
-        strength: Number(formData.strength),
-        shift: formData.shift
+        curriculumId:    formData.curriculumId,
+        semesterNumber:  Number(formData.semesterNumber),
+        sectionLabel:    formData.sectionLabel.trim().toUpperCase(),
+        enrollmentCount: Number(formData.enrollmentCount),
+        shift:           formData.shift,
       };
 
       const response = await fetch(url, {
         method,
         headers: {
           "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`,
-          "x-user-role": role
+          Authorization:  `Bearer ${token}`,
+          "x-user-role":  role,
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
       });
 
       const resData = await response.json();
       if (!response.ok || !resData.success) {
-        throw new Error(resData.message || "Failed to process section record pipeline.");
+        throw new Error(resData.message || "Failed to save section.");
       }
 
       onSuccess();
       onClose();
     } catch (err: any) {
-      setError(err.message || "System error encountered during operational persistence mapping.");
+      setError(err.message || "An error occurred while saving the section.");
     } finally {
-      setLoading(false);
+      setSubmitting(false);
+      submitLockRef.current = false;
     }
   };
 
   return (
     <div className="fixed inset-0 bg-gray-900/30 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.08)] max-w-lg w-full overflow-hidden border border-gray-100 text-gray-700">
-        
+
         <div className="px-6 py-4 border-b border-gray-50 flex justify-between items-center bg-white">
           <h3 className="text-[14px] font-bold text-gray-950">
-            {sectionToEdit ? "Edit Structural Section Parameters" : "Create New Class Section Node"}
+            {sectionToEdit ? "Edit Section" : "Create New Section"}
           </h3>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors">
             <X size={18} />
@@ -110,71 +204,104 @@ export default function SectionFormModal({ isOpen, onClose, onSuccess, sectionTo
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Program Code *</label>
-              <input
-                type="text"
-                required
-                placeholder="e.g., BSCS, BBA"
-                value={formData.program}
-                onChange={(e) => setFormData({ ...formData, program: e.target.value })}
-                className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
-              />
+          {curriculaError && (
+            <div className="flex items-start gap-2 p-3 bg-amber-50 border border-amber-100 text-amber-700 text-[12px] font-medium rounded-xl">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <span>{curriculaError}</span>
             </div>
+          )}
+
+          {/* Curriculum selector */}
+          <div>
+            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+              Curriculum *
+            </label>
+            <select
+              required
+              value={formData.curriculumId}
+              disabled={curriculaLoading}
+              onChange={(e) => handleCurriculumChange(Number(e.target.value))}
+              className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF] transition-all disabled:bg-gray-50 disabled:text-gray-400"
+            >
+              <option value={0} disabled>
+                {curriculaLoading ? "Loading curricula..." : "Select an active curriculum"}
+              </option>
+              {curricula.map((c) => (
+                <option key={c.curriculumId} value={c.curriculumId}>
+                  {c.program?.code} — {c.versionLabel}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            {/* Semester — bounded by selected curriculum's totalSemesters */}
             <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Section Name *</label>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Semester *
+              </label>
+              <select
+                required
+                value={formData.semesterNumber}
+                disabled={!formData.curriculumId}
+                onChange={(e) => setFormData({ ...formData, semesterNumber: Number(e.target.value) })}
+                className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF] transition-all disabled:bg-gray-50 disabled:text-gray-400"
+              >
+                {semesterOptions.map((s) => (
+                  <option key={s} value={s}>Semester {s}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Section label */}
+            <div>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Section Label *
+              </label>
               <input
                 type="text"
                 required
-                placeholder="e.g., A, B, 6B"
-                value={formData.sectionName}
-                onChange={(e) => setFormData({ ...formData, sectionName: e.target.value })}
+                placeholder="e.g., A, B, C"
+                value={formData.sectionLabel}
+                onChange={(e) => setFormData({ ...formData, sectionLabel: e.target.value })}
                 className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
               />
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-4">
+            {/* Enrollment count */}
             <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Semester Index *</label>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Enrollment Count *
+              </label>
               <input
                 type="number"
                 required
-                min={1}
-                max={12}
-                value={formData.semester}
-                onChange={(e) => setFormData({ ...formData, semester: Number(e.target.value) })}
+                min={0}
+                value={formData.enrollmentCount}
+                onChange={(e) => setFormData({ ...formData, enrollmentCount: Number(e.target.value) })}
                 className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
               />
             </div>
+
+            {/* Shift */}
             <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Shift Allocation</label>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Shift
+              </label>
               <select
                 value={formData.shift}
-                onChange={(e) => setFormData({ ...formData, shift: e.target.value })}
-                className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-semibold bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF]"
+                onChange={(e) => setFormData({ ...formData, shift: e.target.value as "MORNING" | "EVENING" })}
+                className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF] transition-all"
               >
-                <option value="MORNING">MORNING Shift</option>
-                <option value="EVENING">EVENING Shift</option>
+                <option value="MORNING">Morning</option>
+                <option value="EVENING">Evening</option>
               </select>
             </div>
           </div>
 
-          <div>
-            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Student Capacity (Strength) *</label>
-            <input
-              type="number"
-              required
-              min={1}
-              max={200}
-              value={formData.strength}
-              onChange={(e) => setFormData({ ...formData, strength: Number(e.target.value) })}
-              className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
-            />
-          </div>
-
-          <div className="flex justify-end gap-3 pt-4 border-t border-gray-50 bg-white">
+          <div className="flex justify-end gap-3 pt-4 border-t border-gray-50">
             <button
               type="button"
               onClick={onClose}
@@ -184,11 +311,11 @@ export default function SectionFormModal({ isOpen, onClose, onSuccess, sectionTo
             </button>
             <button
               type="submit"
-              disabled={loading}
-              className="px-5 py-2 bg-[#3B96FF] text-white rounded-xl text-[13px] font-bold hover:bg-[#2585FA] shadow-[0_4px_12px_rgba(59,150,255,0.15)] transition-all flex items-center gap-2"
+              disabled={submitting || curriculaLoading}
+              className="px-5 py-2 bg-[#3B96FF] text-white rounded-xl text-[13px] font-bold hover:bg-[#2585FA] shadow-[0_4px_12px_rgba(59,150,255,0.15)] transition-all flex items-center gap-2 disabled:bg-blue-300 disabled:cursor-not-allowed"
             >
-              {loading ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
-              <span>{sectionToEdit ? "Save Configuration" : "Instantiate Section"}</span>
+              {submitting ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+              <span>{sectionToEdit ? "Save Changes" : "Create Section"}</span>
             </button>
           </div>
         </form>

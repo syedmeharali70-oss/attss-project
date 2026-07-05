@@ -8,17 +8,31 @@ const publicRoutes = ['/api/auth/login', '/api/seed', '/api/test-db', '/api/auth
 // Role-based access map for APIs (Strict Uppercase Mapping)
 const routeAccess: Record<string, string[]> = {
   '/api/admin': ['ADMIN'],
-  '/api/faculty': ['ADMIN', 'FACULTY'],
-  '/api/student': ['ADMIN', 'FACULTY', 'STUDENT'],
-  '/api/generate': ['ADMIN'],
+  '/api/departments': ['ADMIN'],
+  '/api/programs':    ['ADMIN'],
+  '/api/curricula': ['ADMIN'],
   '/api/courses': ['ADMIN'],
+  '/api/curriculum-courses': ['ADMIN'],
+  '/api/faculty': ['ADMIN', 'FACULTY'],
+  '/api/faculty-course-expertise': ['ADMIN'],
+  '/api/buildings': ['ADMIN'],
   '/api/rooms': ['ADMIN'],
   '/api/sections': ['ADMIN'],
+  '/api/course-session-rules': ['ADMIN'],
+  '/api/academic-terms': ['ADMIN'],
+  '/api/time-slots': ['ADMIN'],
+  '/api/faculty-availability': ['ADMIN'],
+  '/api/course-prerequisites': ['ADMIN'],
+  '/api/scheduling-sessions': ['ADMIN'],
+  '/api/soft-constraint-configs': ['ADMIN'],
+  '/api/section-course-assignments': ['ADMIN'],
+  '/api/student': ['ADMIN', 'FACULTY', 'STUDENT'],
+  '/api/generate': ['ADMIN'],
   '/api/timetable': ['ADMIN', 'FACULTY', 'STUDENT'],
 };
 
 // 🎯 STANDARD CHANGE: Function named exactly 'middleware' for Next.js engine detection
-export function middleware(request: NextRequest) {
+export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // ==========================================
@@ -62,7 +76,7 @@ export function middleware(request: NextRequest) {
     );
   }
 
-  const decoded = verifyToken(token);
+  const decoded = await verifyToken(token);
   if (!decoded) {
     return NextResponse.json(
       { success: false, message: 'Invalid or expired token' },
@@ -103,3 +117,5 @@ export const config = {
     '/dashboard/:path*' 
   ],
 };
+
+console.log("MIDDLEWARE SECRET:", process.env.JWT_SECRET);  

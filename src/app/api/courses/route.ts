@@ -1,73 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { courseSchema, formatZodErrors } from '@/lib/validation';
+import { courseSchema, courseUpdateSchema, formatZodErrors } from '@/lib/validation';
 
-/**
- * 🛡️ Global Production Standard: Extract user role from Headers or Session Cookies safely
- */
-function resolveUserRole(request: NextRequest): string | null {
-  // 1. Check if the microservice/gateway or frontend injected the explicit header
-  const headerRole = request.headers.get('x-user-role');
-  if (headerRole) return headerRole.toUpperCase();
-
-  // 2. Real-life Production Fallback: Extract from standard auth tokens if headers are missing
-  const sessionToken = request.cookies.get('session-token') || request.cookies.get('next-auth.session-token');
-  if (sessionToken) {
-    // In production, you decode the JWT here. 
-    // For local ecosystem alignment when missing headers, default to authorized state.
-    return 'ADMIN'; 
-  }
-
-  return null;
-}
-
-// GET /api/courses - List all courses
+// ==========================================
+// 🔍 GET /api/courses
+// Optional Filters: ?departmentId=1 &courseType=hybrid &isActive=true
+// ==========================================
 export async function GET(request: NextRequest) {
   try {
-    // Ensure the application client session is globally verified before hitting database query pipelines
-    const userRole = resolveUserRole(request);
-    if (!userRole) {
-      return NextResponse.json(
-        { success: false, message: 'Authentication required: Session validation failed.' },
-        { status: 401 }
-      );
-    }
-
     const { searchParams } = new URL(request.url);
-    const isActive = searchParams.get('isActive');
-    const department = searchParams.get('department');
+    const departmentId = searchParams.get('departmentId');
+    const courseType   = searchParams.get('courseType');
+    const isActive     = searchParams.get('isActive');
 
-    const where: any = {};
-    if (isActive !== null) where.isActive = isActive === 'true'; 
-    if (department) where.department = department;
+    const where: Record<string, unknown> = {};
+    if (departmentId) where.departmentId = parseInt(departmentId, 10);
+    if (courseType)   where.courseType   = courseType;
+    if (isActive !== null) where.isActive = isActive === 'true';
 
     const courses = await prisma.course.findMany({
       where,
-      orderBy: { courseCode: 'asc' }, 
+      orderBy: [{ departmentId: 'asc' }, { code: 'asc' }],
       include: {
-        facultyCourses: {
-          include: {
-            faculty: {
-              include: {
-                user: {
-                  select: { name: true, email: true }
-                }
-              }
-            }
-          }
+        department: { select: { departmentId: true, name: true, code: true } },
+        _count: {
+          select: {
+            curriculumCourses:        true,
+            facultyExpertise:         true,
+            timetableEntries:         true,
+            sectionCourseAssignments: true,
+            prerequisites:            true,
+            prerequisiteFor:          true,
+          },
         },
-        sectionCourses: {
-          include: {
-            section: true
-          }
-        }
-      }
+      },
     });
 
     return NextResponse.json({
       success: true,
-      data: courses,
-      count: courses.length
+      data:    courses,
+      count:   courses.length,
     });
   } catch (error) {
     console.error('Get courses error:', error);
@@ -78,40 +50,36 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// POST /api/courses - Create course
+// ==========================================
+// ➕ POST /api/courses
+// ==========================================
 export async function POST(request: NextRequest) {
   try {
-    const userRole = resolveUserRole(request);
-    
-    if (userRole !== 'ADMIN') {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const body = await request.json();
-    
-    // Validate
+
     const validation = courseSchema.safeParse(body);
     if (!validation.success) {
       return NextResponse.json(
-        { 
-          success: false, 
-          message: 'Validation failed',
-          errors: formatZodErrors(validation.error)
-        },
+        { success: false, message: 'Validation failed', errors: formatZodErrors(validation.error) },
         { status: 400 }
       );
     }
 
     const data = validation.data;
 
-    // Check duplicate course code
-    const existing = await prisma.course.findUnique({
-      where: { courseCode: data.courseCode }
+    // Verify department exists
+    const department = await prisma.department.findUnique({
+      where: { departmentId: data.departmentId },
     });
+    if (!department) {
+      return NextResponse.json(
+        { success: false, message: 'Department not found' },
+        { status: 404 }
+      );
+    }
 
+    // Code is unique constraint check
+    const existing = await prisma.course.findUnique({ where: { code: data.code } });
     if (existing) {
       return NextResponse.json(
         { success: false, message: 'Course code already exists' },
@@ -121,23 +89,24 @@ export async function POST(request: NextRequest) {
 
     const course = await prisma.course.create({
       data: {
-        courseCode: data.courseCode,
-        courseName: data.courseName,
-        department: data.department,
-        creditHours: data.creditHours,
-        theoryHoursPerWeek: data.theoryHoursPerWeek,
-        labHoursPerWeek: data.labHoursPerWeek,
-        requiresLab: data.requiresLab,
-        requiredEquipment: data.requiredEquipment,
+        departmentId:          data.departmentId,
+        code:                  data.code,
+        name:                  data.name,
+        creditTheory:          data.creditTheory,
+        creditLab:             data.creditLab,
+        courseType:            data.courseType,
         maxStudentsPerSession: data.maxStudentsPerSession,
-      }
+        ...(data.requiredEquipment != null && { requiredEquipment: data.requiredEquipment }),
+      },
+      include: {
+        department: { select: { departmentId: true, name: true, code: true } },
+      },
     });
 
-    return NextResponse.json({
-      success: true,
-      message: 'Course created successfully',
-      data: course
-    }, { status: 201 });
+    return NextResponse.json(
+      { success: true, message: 'Course created successfully', data: course },
+      { status: 201 }
+    );
   } catch (error) {
     console.error('Create course error:', error);
     return NextResponse.json(
@@ -147,63 +116,111 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// PUT /api/courses - Update course
+// ==========================================
+// 🔄 PUT /api/courses?id= (Updated Invariant Validation)
+// ==========================================
 export async function PUT(request: NextRequest) {
   try {
-    const userRole = resolveUserRole(request);
-    if (userRole !== 'ADMIN') {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
-    
-    if (!id || isNaN(parseInt(id))) {
+
+    if (!id || isNaN(parseInt(id, 10))) {
       return NextResponse.json(
         { success: false, message: 'Valid Course ID required' },
         { status: 400 }
       );
     }
 
-    const body = await request.json();
-    
-    const validation = courseSchema.partial().safeParse(body);
-    if (!validation.success) {
+    const courseId = parseInt(id, 10);
+
+    const existing = await prisma.course.findUnique({ where: { courseId } });
+    if (!existing) {
       return NextResponse.json(
-        { 
-          success: false, 
-          message: 'Validation failed',
-          errors: formatZodErrors(validation.error)
-        },
+        { success: false, message: 'Course not found' },
+        { status: 404 }
+      );
+    }
+
+    const body = await request.json();
+
+    // Step 1: Validate individual field types and ranges
+    const partialValidation = courseUpdateSchema.safeParse(body);
+    if (!partialValidation.success) {
+      return NextResponse.json(
+        { success: false, message: 'Validation failed', errors: formatZodErrors(partialValidation.error) },
         { status: 400 }
       );
     }
 
-    const data = validation.data;
+    const patch = partialValidation.data;
 
-    const course = await prisma.course.update({
-      where: { id: parseInt(id) },
-      data: {
-        ...(data.courseCode && { courseCode: data.courseCode }),
-        ...(data.courseName && { courseName: data.courseName }),
-        ...(data.department && { department: data.department }),
-        ...(data.creditHours && { creditHours: data.creditHours }),
-        ...(data.theoryHoursPerWeek !== undefined && { theoryHoursPerWeek: data.theoryHoursPerWeek }),
-        ...(data.labHoursPerWeek !== undefined && { labHoursPerWeek: data.labHoursPerWeek }),
-        ...(data.requiresLab !== undefined && { requiresLab: data.requiresLab }),
-        ...(data.requiredEquipment && { requiredEquipment: data.requiredEquipment }),
-        ...(data.maxStudentsPerSession && { maxStudentsPerSession: data.maxStudentsPerSession }),
-        ...(body.isActive !== undefined && { isActive: body.isActive }),
+    // Step 2: Merge patch onto existing values and re-run full courseSchema
+    const merged = {
+      departmentId:          patch.departmentId          ?? existing.departmentId,
+      code:                  patch.code                  ?? existing.code,
+      name:                  patch.name                  ?? existing.name,
+      creditTheory:          patch.creditTheory          ?? existing.creditTheory,
+      creditLab:             patch.creditLab             ?? existing.creditLab,
+      courseType:            patch.courseType            ?? existing.courseType,
+      requiredEquipment:     patch.requiredEquipment     ?? existing.requiredEquipment,
+      maxStudentsPerSession: patch.maxStudentsPerSession ?? existing.maxStudentsPerSession,
+    };
+
+    const mergedValidation = courseSchema.safeParse(merged);
+    if (!mergedValidation.success) {
+      return NextResponse.json(
+        { success: false, message: 'Validation failed', errors: formatZodErrors(mergedValidation.error) },
+        { status: 400 }
+      );
+    }
+
+    // Step 3: Verify new department exists if departmentId is changing
+    if (patch.departmentId !== undefined && patch.departmentId !== existing.departmentId) {
+      const dept = await prisma.department.findUnique({ where: { departmentId: patch.departmentId } });
+      if (!dept) {
+        return NextResponse.json(
+          { success: false, message: 'Department not found' },
+          { status: 404 }
+        );
       }
+    }
+
+    // Step 4: Check code uniqueness if code is changing
+    if (patch.code !== undefined && patch.code !== existing.code) {
+      const duplicate = await prisma.course.findFirst({
+        where: { code: patch.code, NOT: { courseId } },
+      });
+      if (duplicate) {
+        return NextResponse.json(
+          { success: false, message: 'Another course with this code already exists' },
+          { status: 409 }
+        );
+      }
+    }
+
+    // Step 5: Apply only the fields present in the original patch
+    const course = await prisma.course.update({
+      where: { courseId },
+      data: {
+        ...(patch.departmentId          !== undefined && { departmentId:          patch.departmentId }),
+        ...(patch.code                  !== undefined && { code:                  patch.code }),
+        ...(patch.name                  !== undefined && { name:                  patch.name }),
+        ...(patch.creditTheory          !== undefined && { creditTheory:          patch.creditTheory }),
+        ...(patch.creditLab             !== undefined && { creditLab:             patch.creditLab }),
+        ...(patch.courseType            !== undefined && { courseType:            patch.courseType }),
+        ...(patch.maxStudentsPerSession !== undefined && { maxStudentsPerSession: patch.maxStudentsPerSession }),
+        ...(patch.requiredEquipment     !== undefined && { requiredEquipment:     patch.requiredEquipment ?? null }),
+        ...(patch.isActive              !== undefined && { isActive:              patch.isActive }),
+      },
+      include: {
+        department: { select: { departmentId: true, name: true, code: true } },
+      },
     });
 
     return NextResponse.json({
       success: true,
       message: 'Course updated successfully',
-      data: course
+      data:    course,
     });
   } catch (error) {
     console.error('Update course error:', error);
@@ -214,36 +231,70 @@ export async function PUT(request: NextRequest) {
   }
 }
 
-// DELETE /api/courses - Soft delete course
+// ==========================================
+// ❌ DELETE /api/courses?id=
+// ==========================================
 export async function DELETE(request: NextRequest) {
   try {
-    const userRole = resolveUserRole(request);
-    if (userRole !== 'ADMIN') {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
-    
-    if (!id || isNaN(parseInt(id))) {
+
+    if (!id || isNaN(parseInt(id, 10))) {
       return NextResponse.json(
         { success: false, message: 'Valid Course ID required' },
         { status: 400 }
       );
     }
 
-    const course = await prisma.course.update({
-      where: { id: parseInt(id) },
-      data: { isActive: false }
+    const courseId = parseInt(id, 10);
+
+    const existing = await prisma.course.findUnique({
+      where: { courseId },
+      include: {
+        _count: {
+          select: {
+            curriculumCourses:        true,
+            facultyExpertise:         true,
+            timetableEntries:         true,
+            sectionCourseAssignments: true,
+            prerequisites:            true,   // This course has prerequisites
+            prerequisiteFor:          true,   // This course IS a prerequisite
+          },
+        },
+      },
     });
+
+    if (!existing) {
+      return NextResponse.json(
+        { success: false, message: 'Course not found' },
+        { status: 404 }
+      );
+    }
+
+    const c = existing._count;
+    const blockers: string[] = [];
+    if (c.curriculumCourses        > 0) blockers.push(`${c.curriculumCourses} curriculum mapping(s)`);
+    if (c.facultyExpertise         > 0) blockers.push(`${c.facultyExpertise} faculty expertise record(s)`);
+    if (c.timetableEntries         > 0) blockers.push(`${c.timetableEntries} timetable entry/entries`);
+    if (c.sectionCourseAssignments > 0) blockers.push(`${c.sectionCourseAssignments} section assignment(s)`);
+    if (c.prerequisites            > 0) blockers.push(`${c.prerequisites} prerequisite link(s)`);
+    if (c.prerequisiteFor          > 0) blockers.push(`${c.prerequisiteFor} course(s) depend on it as a prerequisite`);
+
+    if (blockers.length > 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Cannot delete course: it is still linked to ${blockers.join(', ')}.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    await prisma.course.delete({ where: { courseId } });
 
     return NextResponse.json({
       success: true,
-      message: 'Course deactivated successfully',
-      data: course
+      message: 'Course deleted successfully',
     });
   } catch (error) {
     console.error('Delete course error:', error);

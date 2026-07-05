@@ -7,46 +7,46 @@
 //  No legacy fields. No backward-compat shims.
 //  All enum values match Prisma enum values exactly.
 // ============================================================
- 
+
 import { z } from "zod";
- 
+
 // ============================================================
 // ENUM MIRRORS
 // Defined once here, reused in every schema that needs them.
 // Values match the Prisma schema enum values exactly.
 // ============================================================
- 
+
 export const RoleEnum = z.enum(["admin", "faculty", "student"]);
- 
+
 export const FacultyTypeEnum = z.enum([
   "permanent",
   "visiting",
   "contractual",
 ]);
- 
+
 export const RoomTypeEnum = z.enum([
   "lecture_hall",
   "lab",
   "seminar_room",
   "auditorium",
 ]);
- 
+
 export const CourseTypeEnum = z.enum([
   "pure_theory",
   "hybrid",
   "pure_practical",
   "short_course",
 ]);
- 
+
 export const EntryTypeEnum = z.enum(["theory", "lab", "tutorial"]);
- 
+
 export const RoomTypeRequiredEnum = z.enum([
   "lecture_hall",
   "lab",
   "seminar_room",
   "any",
 ]);
- 
+
 export const DayOfWeekEnum = z.enum([
   "Monday",
   "Tuesday",
@@ -55,15 +55,15 @@ export const DayOfWeekEnum = z.enum([
   "Friday",
   "Saturday",
 ]);
- 
+
 export const ShiftEnum = z.enum(["MORNING", "EVENING"]);
- 
+
 export const AvailabilityTypeEnum = z.enum([
   "preferred",
   "available",
   "unavailable",
 ]);
- 
+
 export const SessionStatusEnum = z.enum([
   "pending",
   "running",
@@ -71,21 +71,21 @@ export const SessionStatusEnum = z.enum([
   "failed",
   "published",
 ]);
- 
+
 export const ViolationSeverityEnum = z.enum(["hard", "soft"]);
- 
+
 // ============================================================
 // AUTH SCHEMAS
 // User model: userId, name, email, passwordHash, role,
 //             isActive, createdAt, updatedAt
 // ============================================================
- 
+
 // POST /api/auth/login
 export const loginSchema = z.object({
   email: z.string().email("Invalid email format"),
   password: z.string().min(6, "Password must be at least 6 characters"),
 });
- 
+
 // POST /api/auth/register
 // name is required — User.name is non-nullable in the schema.
 // role uses the Prisma enum values (lowercase).
@@ -101,68 +101,72 @@ export const registerSchema = z.object({
   password: z.string().min(6, "Password must be at least 6 characters"),
   role: RoleEnum,
 });
- 
+
 // ============================================================
 // BUILDING SCHEMA
 // Building model: buildingId, name, code, rooms[]
 // ============================================================
- 
+
 export const buildingSchema = z.object({
   name: z
     .string()
+    .trim()
     .min(1, "Building name is required")
     .max(120, "Building name must be at most 120 characters"),
   code: z
     .string()
+    .trim()
     .min(1, "Building code is required")
     .max(20, "Building code must be at most 20 characters"),
 });
- 
+
 export const buildingUpdateSchema = buildingSchema.partial();
- 
+
 // ============================================================
 // ROOM SCHEMA
 // Room model: roomId, roomNumber, buildingId, roomType,
 //             capacity, isActive, createdAt, updatedAt
 // ============================================================
- 
+
 export const roomSchema = z.object({
   roomNumber: z
     .string()
+    .trim()
     .min(1, "Room number is required")
     .max(20, "Room number must be at most 20 characters"),
   buildingId: z.number().int().positive("Building ID must be a positive integer"),
   roomType: RoomTypeEnum,
   capacity: z.number().int().min(1, "Capacity must be at least 1"),
 });
- 
+
 export const roomUpdateSchema = roomSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
- 
+
 // ============================================================
 // ROOM EQUIPMENT SCHEMA
 // RoomEquipment model: equipmentId, roomId, equipmentName,
 //                      quantity
 // ============================================================
- 
+
 export const roomEquipmentSchema = z.object({
   roomId: z.number().int().positive("Room ID must be a positive integer"),
   equipmentName: z
     .string()
+    .trim()
     .min(1, "Equipment name is required")
     .max(100, "Equipment name must be at most 100 characters"),
   quantity: z.number().int().min(1, "Quantity must be at least 1"),
 });
- 
+
 export const roomEquipmentUpdateSchema = roomEquipmentSchema.partial();
- 
+
 // ============================================================
 // DEPARTMENT SCHEMA
 // Department model: departmentId, name, code, hodFacultyId,
 //                   createdAt, updatedAt
 // ============================================================
- 
+
 export const departmentSchema = z.object({
   name: z
     .string()
@@ -179,15 +183,15 @@ export const departmentSchema = z.object({
     .optional()
     .nullable(),
 });
- 
+
 export const departmentUpdateSchema = departmentSchema.partial();
- 
+
 // ============================================================
 // PROGRAM SCHEMA
 // Program model: programId, departmentId, name, code,
 //                totalSemesters, isActive, createdAt
 // ============================================================
- 
+
 export const programSchema = z.object({
   departmentId: z
     .number()
@@ -208,17 +212,17 @@ export const programSchema = z.object({
     .max(12, "Total semesters must be at most 12")
     .default(8),
 });
- 
+
 export const programUpdateSchema = programSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
- 
+
 // ============================================================
 // CURRICULUM SCHEMA
 // Curriculum model: curriculumId, programId, versionLabel,
 //                   effectiveFrom, isActive, createdAt
 // ============================================================
- 
+
 export const curriculumSchema = z.object({
   programId: z
     .number()
@@ -230,18 +234,18 @@ export const curriculumSchema = z.object({
     .max(40, "Version label must be at most 40 characters"),
   effectiveFrom: z.coerce.date().optional().nullable(),
 });
- 
+
 export const curriculumUpdateSchema = curriculumSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
- 
+
 // ============================================================
 // CURRICULUM COURSE SCHEMA
 // CurriculumCourse model: curriculumId, courseId,
 //                         semesterNumber, isElective
 // Composite PK — both IDs required on create.
 // ============================================================
- 
+
 export const curriculumCourseSchema = z.object({
   curriculumId: z
     .number()
@@ -258,7 +262,20 @@ export const curriculumCourseSchema = z.object({
     .max(12, "Semester number must be at most 12"),
   isElective: z.boolean().default(false),
 });
- 
+
+// PUT only allows updating semesterNumber and isElective.
+// curriculumId and courseId form the composite PK and cannot be changed --
+// changing them is semantically "delete this mapping, create a new one".
+export const curriculumCourseUpdateSchema = z.object({
+  semesterNumber: z
+    .number()
+    .int()
+    .min(1, "Semester number must be at least 1")
+    .max(12, "Semester number must be at most 12")
+    .optional(),
+  isElective: z.boolean().optional(),
+});
+
 // ============================================================
 // COURSE SCHEMA
 // Course model: courseId, departmentId, code, name,
@@ -266,8 +283,11 @@ export const curriculumCourseSchema = z.object({
 //               requiredEquipment, maxStudentsPerSession,
 //               isActive, createdAt, updatedAt
 // ============================================================
- 
-export const courseSchema = z.object({
+
+// courseBase is the plain object — not refined — so .partial() can be
+// safely called on it for the update schema (Zod 4 forbids .partial()
+// on a refined schema, same fix applied to academicTermSchema earlier).
+export const courseBase = z.object({
   departmentId: z
     .number()
     .int()
@@ -304,16 +324,70 @@ export const courseSchema = z.object({
     .min(1, "Max students per session must be at least 1")
     .default(60),
 });
- 
-export const courseUpdateSchema = courseSchema.partial().extend({
-  isActive: z.boolean().optional(),
-});
- 
+
+// Cross-field refinements enforce courseType/credit consistency so that
+// every course has a matching CourseSessionRule for the generator.
+// A pure_theory course with creditLab > 0 has no matching rule and
+// would be silently skipped during timetable generation.
+export const courseSchema = courseBase
+  .refine(
+    (d) => d.courseType !== "pure_theory" || d.creditLab === 0,
+    { message: "Pure theory courses cannot have lab credits", path: ["creditLab"] }
+  )
+  .refine(
+    (d) => d.courseType !== "pure_practical" || d.creditTheory === 0,
+    { message: "Pure practical courses cannot have theory credits", path: ["creditTheory"] }
+  )
+  .refine(
+    (d) => d.courseType !== "hybrid" || (d.creditTheory > 0 && d.creditLab > 0),
+    { message: "Hybrid courses must have both theory and lab credits", path: ["courseType"] }
+  )
+  .refine(
+    (d) => d.courseType !== "short_course" || d.creditLab === 0,
+    { message: "Short courses cannot have lab credits", path: ["creditLab"] }
+  );
+
+// Update schema: .partial() called on courseBase (not courseSchema),
+// then cross-field checks re-applied in partial-safe form — only
+// enforced when both relevant fields are present in the patch.
+export const courseUpdateSchema = courseBase
+  .partial()
+  .extend({ isActive: z.boolean().optional() })
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.creditLab === undefined) return true;
+      return d.courseType !== "pure_theory" || d.creditLab === 0;
+    },
+    { message: "Pure theory courses cannot have lab credits", path: ["creditLab"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.creditTheory === undefined) return true;
+      return d.courseType !== "pure_practical" || d.creditTheory === 0;
+    },
+    { message: "Pure practical courses cannot have theory credits", path: ["creditTheory"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined) return true;
+      if (d.courseType !== "hybrid") return true;
+      return (d.creditTheory ?? 0) > 0 && (d.creditLab ?? 0) > 0;
+    },
+    { message: "Hybrid courses must have both theory and lab credits", path: ["courseType"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.creditLab === undefined) return true;
+      return d.courseType !== "short_course" || d.creditLab === 0;
+    },
+    { message: "Short courses cannot have lab credits", path: ["creditLab"] }
+  );
+
 // ============================================================
 // COURSE PREREQUISITE SCHEMA
 // CoursePrerequisite model: courseId, prerequisiteCourseId
 // ============================================================
- 
+
 export const coursePrerequisiteSchema = z.object({
   courseId: z
     .number()
@@ -327,15 +401,18 @@ export const coursePrerequisiteSchema = z.object({
   (data) => data.courseId !== data.prerequisiteCourseId,
   { message: "A course cannot be its own prerequisite" }
 );
- 
+
 // ============================================================
 // COURSE SESSION RULE SCHEMA
 // CourseSessionRule model: ruleId, courseType, creditTheory,
 //   creditLab, entryType, sessionsPerWeek, durationMins,
 //   roomTypeRequired, notes
 // ============================================================
- 
-export const courseSessionRuleSchema = z.object({
+
+// courseSessionRuleBase is the plain object without refinements so that
+// .partial() can be safely called for the update schema (Zod 4 forbids
+// .partial() on a refined schema — same pattern used in courseSchema).
+export const courseSessionRuleBase = z.object({
   courseType: CourseTypeEnum,
   creditTheory: z
     .number()
@@ -361,21 +438,97 @@ export const courseSessionRuleSchema = z.object({
   roomTypeRequired: RoomTypeRequiredEnum.default("any"),
   notes: z
     .string()
+    .trim()
     .max(255, "Notes must be at most 255 characters")
     .optional()
     .nullable(),
 });
- 
-export const courseSessionRuleUpdateSchema =
-  courseSessionRuleSchema.partial();
- 
+
+// Cross-field rules prevent unreachable dead configuration.
+// A pure_theory rule with creditLab > 0 can never match a valid Course
+// (courseSchema rejects that combination), so the generator would silently
+// skip any course mapped to such a rule. Same logic for other combinations.
+export const courseSessionRuleSchema = courseSessionRuleBase
+  .refine(
+    (d) => d.courseType !== "pure_theory" || d.creditLab === 0,
+    { message: "Pure theory rules cannot have lab credits", path: ["creditLab"] }
+  )
+  .refine(
+    (d) => d.courseType !== "pure_practical" || d.creditTheory === 0,
+    { message: "Pure practical rules cannot have theory credits", path: ["creditTheory"] }
+  )
+  .refine(
+    (d) => d.courseType !== "hybrid" || (d.creditTheory > 0 && d.creditLab > 0),
+    { message: "Hybrid rules must have both theory and lab credits", path: ["courseType"] }
+  )
+  .refine(
+    (d) => d.courseType !== "short_course" || d.creditLab === 0,
+    { message: "Short course rules cannot have lab credits", path: ["creditLab"] }
+  )
+  .refine(
+    (d) => d.courseType !== "pure_theory" || d.entryType === "theory",
+    { message: "Pure theory rules must have entry type 'theory'", path: ["entryType"] }
+  )
+  .refine(
+    (d) => d.courseType !== "pure_practical" || d.entryType === "lab",
+    { message: "Pure practical rules must have entry type 'lab'", path: ["entryType"] }
+  );
+
+// Update schema: .partial() called on base (not the refined schema).
+// Partial-safe refinements only fire when both fields are present.
+export const courseSessionRuleUpdateSchema = courseSessionRuleBase
+  .partial()
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.creditLab === undefined) return true;
+      return d.courseType !== "pure_theory" || d.creditLab === 0;
+    },
+    { message: "Pure theory rules cannot have lab credits", path: ["creditLab"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.creditTheory === undefined) return true;
+      return d.courseType !== "pure_practical" || d.creditTheory === 0;
+    },
+    { message: "Pure practical rules cannot have theory credits", path: ["creditTheory"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined) return true;
+      if (d.courseType !== "hybrid") return true;
+      return (d.creditTheory ?? 0) > 0 && (d.creditLab ?? 0) > 0;
+    },
+    { message: "Hybrid rules must have both theory and lab credits", path: ["courseType"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.creditLab === undefined) return true;
+      return d.courseType !== "short_course" || d.creditLab === 0;
+    },
+    { message: "Short course rules cannot have lab credits", path: ["creditLab"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.entryType === undefined) return true;
+      return d.courseType !== "pure_theory" || d.entryType === "theory";
+    },
+    { message: "Pure theory rules must have entry type 'theory'", path: ["entryType"] }
+  )
+  .refine(
+    (d) => {
+      if (d.courseType === undefined || d.entryType === undefined) return true;
+      return d.courseType !== "pure_practical" || d.entryType === "lab";
+    },
+    { message: "Pure practical rules must have entry type 'lab'", path: ["entryType"] }
+  );
+
 // ============================================================
 // FACULTY SCHEMA
 // Faculty model: facultyId, userId, employeeCode, fullName,
 //                designation, maxWeeklyHours, facultyType,
 //                isActive, createdAt, updatedAt
 // ============================================================
- 
+
 export const facultySchema = z.object({
   userId: z.number().int().positive("User ID must be a positive integer"),
   employeeCode: z
@@ -399,18 +552,80 @@ export const facultySchema = z.object({
     .default(12),
   facultyType: FacultyTypeEnum.default("permanent"),
 });
- 
-export const facultyUpdateSchema = facultySchema.partial().extend({
+
+// facultyUpdateSchema explicitly excludes userId.
+// userId is the immutable identity link between Faculty and User —
+// allowing it to change via PUT would silently reassign a faculty
+// member to a different user account, which is never a valid operation.
+export const facultyUpdateSchema = z.object({
+  employeeCode: z
+    .string()
+    .min(1, "Employee code is required")
+    .max(30, "Employee code must be at most 30 characters")
+    .optional(),
+  fullName: z
+    .string()
+    .min(1, "Full name is required")
+    .max(120, "Full name must be at most 120 characters")
+    .optional(),
+  designation: z
+    .string()
+    .max(80, "Designation must be at most 80 characters")
+    .optional()
+    .nullable(),
+  maxWeeklyHours: z
+    .number()
+    .int()
+    .min(1, "Max weekly hours must be at least 1")
+    .max(40, "Max weekly hours must be at most 40")
+    .optional(),
+  facultyType: FacultyTypeEnum.optional(),
   isActive: z.boolean().optional(),
 });
- 
+
+// facultyCreateSchema is used by POST /api/faculty.
+// It differs from facultySchema because:
+//   - userId is NOT included (User is created inside the transaction)
+//   - email + password are included (to create the linked User account)
+//   - departmentId is optional (creates initial FacultyDepartment if provided)
+export const facultyCreateSchema = z.object({
+  email: z.string().email("Invalid email format").max(180),
+  password: z.string().min(6, "Password must be at least 6 characters"),
+  employeeCode: z
+    .string()
+    .min(1, "Employee code is required")
+    .max(30, "Employee code must be at most 30 characters"),
+  fullName: z
+    .string()
+    .min(1, "Full name is required")
+    .max(120, "Full name must be at most 120 characters"),
+  designation: z
+    .string()
+    .max(80, "Designation must be at most 80 characters")
+    .optional()
+    .nullable(),
+  maxWeeklyHours: z
+    .number()
+    .int()
+    .min(1, "Max weekly hours must be at least 1")
+    .max(40, "Max weekly hours must be at most 40")
+    .default(12),
+  facultyType: FacultyTypeEnum.default("permanent"),
+  departmentId: z
+    .number()
+    .int()
+    .positive("Department ID must be a positive integer")
+    .optional()
+    .nullable(),
+});
+
 // ============================================================
 // FACULTY WORKLOAD POLICY SCHEMA
 // FacultyWorkloadPolicy model: policyId, facultyId,
 //   maxWeeklyHours, maxCoursesPerSem, contractStart,
 //   contractEnd, contractRef, notes, createdAt, updatedAt
 // ============================================================
- 
+
 export const facultyWorkloadPolicySchema = z.object({
   facultyId: z
     .number()
@@ -443,16 +658,16 @@ export const facultyWorkloadPolicySchema = z.object({
     .optional()
     .nullable(),
 });
- 
+
 export const facultyWorkloadPolicyUpdateSchema =
   facultyWorkloadPolicySchema.partial();
- 
+
 // ============================================================
 // FACULTY DEPARTMENT SCHEMA
 // FacultyDepartment model: facultyId, departmentId,
 //                          isPrimary, joinedAt
 // ============================================================
- 
+
 export const facultyDepartmentSchema = z.object({
   facultyId: z
     .number()
@@ -465,12 +680,12 @@ export const facultyDepartmentSchema = z.object({
   isPrimary: z.boolean().default(false),
   joinedAt: z.coerce.date().optional().nullable(),
 });
- 
+
 // ============================================================
 // FACULTY COURSE EXPERTISE SCHEMA
 // FacultyCourseExpertise model: facultyId, courseId
 // ============================================================
- 
+
 export const facultyCourseExpertiseSchema = z.object({
   facultyId: z
     .number()
@@ -481,14 +696,14 @@ export const facultyCourseExpertiseSchema = z.object({
     .int()
     .positive("Course ID must be a positive integer"),
 });
- 
+
 // ============================================================
 // SECTION SCHEMA
 // Section model: sectionId, curriculumId, semesterNumber,
 //                sectionLabel, enrollmentCount, shift,
 //                isActive, createdAt
 // ============================================================
- 
+
 export const sectionSchema = z.object({
   curriculumId: z
     .number()
@@ -501,6 +716,7 @@ export const sectionSchema = z.object({
     .max(12, "Semester number must be at most 12"),
   sectionLabel: z
     .string()
+    .trim()
     .min(1, "Section label is required")
     .max(10, "Section label must be at most 10 characters"),
   enrollmentCount: z
@@ -510,46 +726,66 @@ export const sectionSchema = z.object({
     .default(0),
   shift: ShiftEnum.default("MORNING"),
 });
- 
+
 export const sectionUpdateSchema = sectionSchema.partial().extend({
   isActive: z.boolean().optional(),
 });
- 
+
 // ============================================================
 // TIME SLOT SCHEMA
 // TimeSlot model: slotId, dayOfWeek, startTime, endTime,
 //                 slotLabel, durationMins, isActive
 // ============================================================
- 
-export const timeSlotSchema = z.object({
+
+// timeSlotBase is the plain object without refinements so .partial()
+// can be safely called for the update schema (Zod 4 forbids .partial()
+// on a refined schema — same pattern as courseBase, courseSessionRuleBase,
+// academicTermBase).
+// durationMins is intentionally absent — it is computed from startTime and
+// endTime in the route handler to prevent the generator receiving
+// inconsistent slot durations.
+export const timeSlotBase = z.object({
   dayOfWeek: DayOfWeekEnum,
   startTime: z
     .string()
-    .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Start time format must be HH:MM"),
+    .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Start time must be in HH:MM format (24-hour)"),
   endTime: z
     .string()
-    .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "End time format must be HH:MM"),
+    .regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "End time must be in HH:MM format (24-hour)"),
   slotLabel: z
     .string()
+    .trim()
     .min(1, "Slot label is required")
     .max(40, "Slot label must be at most 40 characters"),
-  durationMins: z
-    .number()
-    .int()
-    .min(30, "Duration must be at least 30 minutes")
-    .max(300, "Duration must be at most 300 minutes"),
 });
- 
-export const timeSlotUpdateSchema = timeSlotSchema.partial().extend({
-  isActive: z.boolean().optional(),
-});
- 
+
+// Create schema — adds startTime < endTime cross-field rule.
+// HH:MM string comparison is lexicographically equivalent to temporal
+// order for 24-hour time.
+export const timeSlotSchema = timeSlotBase.refine(
+  (d) => d.startTime < d.endTime,
+  { message: "End time must be after start time", path: ["endTime"] }
+);
+
+// Update schema — partial of base (not the refined schema) with a
+// partial-safe time-order refinement that only fires when both are present.
+export const timeSlotUpdateSchema = timeSlotBase
+  .partial()
+  .extend({ isActive: z.boolean().optional() })
+  .refine(
+    (d) => {
+      if (d.startTime === undefined || d.endTime === undefined) return true;
+      return d.startTime < d.endTime;
+    },
+    { message: "End time must be after start time", path: ["endTime"] }
+  );
+
 // ============================================================
 // FACULTY AVAILABILITY SCHEMA
 // FacultyAvailability model: facultyId, slotId,
 //                            availabilityType
 // ============================================================
- 
+
 export const facultyAvailabilitySchema = z.object({
   facultyId: z
     .number()
@@ -561,31 +797,40 @@ export const facultyAvailabilitySchema = z.object({
     .positive("Slot ID must be a positive integer"),
   availabilityType: AvailabilityTypeEnum.default("available"),
 });
- 
+
+// PUT only allows updating availabilityType.
+// facultyId and slotId form the composite PK and cannot be changed —
+// changing them is semantically "delete this record, create a new one".
+export const facultyAvailabilityUpdateSchema = z.object({
+  availabilityType: AvailabilityTypeEnum,
+});
+
 // ============================================================
 // ACADEMIC TERM SCHEMA
 // AcademicTerm model: termId, label, startDate, endDate,
 //                     isCurrent, createdAt
 // ============================================================
- 
-// Base object (no refinement) — used to derive the update schema,
-// since Zod forbids .partial() on a refined schema.
-const academicTermBase = z.object({
+
+// Base object (no refinement) — exported so the PUT handler can use it for
+// type inference on the merge-then-validate pattern (Zod forbids .partial()
+// on a refined schema — same pattern as courseBase and courseSessionRuleBase).
+export const academicTermBase = z.object({
   label: z
     .string()
+    .trim()
     .min(1, "Term label is required")
     .max(40, "Term label must be at most 40 characters"),
   startDate: z.coerce.date(),
   endDate: z.coerce.date(),
   isCurrent: z.boolean().default(false),
 });
- 
+
 // Create schema — applies the date-order refinement.
 export const academicTermSchema = academicTermBase.refine(
   (data) => data.endDate > data.startDate,
   { message: "End date must be after start date", path: ["endDate"] }
 );
- 
+
 // Update schema — partial of the base, then re-applies the date
 // check only when BOTH dates are present in the patch.
 export const academicTermUpdateSchema = academicTermBase
@@ -597,7 +842,7 @@ export const academicTermUpdateSchema = academicTermBase
       data.endDate > data.startDate,
     { message: "End date must be after start date", path: ["endDate"] }
   );
- 
+
 // ============================================================
 // SCHEDULING SESSION SCHEMA
 // SchedulingSession model: sessionId, termId, triggeredBy,
@@ -607,7 +852,7 @@ export const academicTermUpdateSchema = academicTermBase
 // Only termId and algorithm are admin-supplied on creation.
 // All other fields are written by the algorithm engine itself.
 // ============================================================
- 
+
 export const schedulingSessionCreateSchema = z.object({
   termId: z
     .number()
@@ -615,11 +860,24 @@ export const schedulingSessionCreateSchema = z.object({
     .positive("Term ID must be a positive integer"),
   algorithm: z
     .string()
+    .trim()
     .min(1, "Algorithm name is required")
     .max(40, "Algorithm name must be at most 40 characters")
     .default("GA"),
 });
- 
+
+// Admin update schema — only algorithm (when pending) and status (failed→pending reset).
+// All generator metadata fields are written exclusively by the engine, not the admin.
+export const schedulingSessionUpdateSchema = z.object({
+  algorithm: z
+    .string()
+    .trim()
+    .min(1, "Algorithm name is required")
+    .max(40, "Algorithm name must be at most 40 characters")
+    .optional(),
+  status: SessionStatusEnum.optional(),
+});
+
 // Status update — used by the engine to patch its own session row.
 export const schedulingSessionStatusSchema = z.object({
   status: SessionStatusEnum,
@@ -630,7 +888,7 @@ export const schedulingSessionStatusSchema = z.object({
   startedAt: z.coerce.date().optional().nullable(),
   finishedAt: z.coerce.date().optional().nullable(),
 });
- 
+
 // ============================================================
 // SOFT CONSTRAINT CONFIG SCHEMA
 // SoftConstraintConfig model: configId, sessionId,
@@ -638,7 +896,7 @@ export const schedulingSessionStatusSchema = z.object({
 //   createdAt, updatedAt
 // sessionId is nullable (null = global default template).
 // ============================================================
- 
+
 export const softConstraintConfigSchema = z.object({
   sessionId: z
     .number()
@@ -648,6 +906,7 @@ export const softConstraintConfigSchema = z.object({
     .nullable(),
   constraintName: z
     .string()
+    .trim()
     .min(1, "Constraint name is required")
     .max(80, "Constraint name must be at most 80 characters"),
   weight: z
@@ -657,23 +916,25 @@ export const softConstraintConfigSchema = z.object({
     .default(1.0),
   description: z
     .string()
+    .trim()
     .max(255, "Description must be at most 255 characters")
     .optional()
     .nullable(),
+  isActive: z.boolean().optional(),
 });
- 
+
+// Update schema: partial of the full schema (no refinements → Zod 4 safe).
+// isActive is already in the base schema so it's automatically included.
 export const softConstraintConfigUpdateSchema =
-  softConstraintConfigSchema.partial().extend({
-    isActive: z.boolean().optional(),
-  });
- 
+  softConstraintConfigSchema.partial();
+
 // ============================================================
 // SECTION COURSE ASSIGNMENT SCHEMA
 // SectionCourseAssignment model: assignmentId, sessionId,
 //   sectionId, courseId, facultyId, roomId, isElective,
 //   isRepeat, respectsFacultyPolicy, overrideNotes, createdAt
 // ============================================================
- 
+
 export const sectionCourseAssignmentSchema = z.object({
   sessionId: z
     .number()
@@ -704,20 +965,46 @@ export const sectionCourseAssignmentSchema = z.object({
   respectsFacultyPolicy: z.boolean().default(true),
   overrideNotes: z
     .string()
+    .trim()
     .max(255, "Override notes must be at most 255 characters")
     .optional()
     .nullable(),
 });
- 
-export const sectionCourseAssignmentUpdateSchema =
-  sectionCourseAssignmentSchema.partial();
- 
+
+// Update schema excludes identity fields (sessionId, sectionId, courseId).
+// These form the composite unique key — changing them would be semantically
+// equivalent to deleting and recreating the assignment in a different context.
+// Only the generator hint fields and policy flags may be updated after creation.
+export const sectionCourseAssignmentUpdateSchema = z.object({
+  facultyId: z
+    .number()
+    .int()
+    .positive("Faculty ID must be a positive integer")
+    .optional()
+    .nullable(),
+  roomId: z
+    .number()
+    .int()
+    .positive("Room ID must be a positive integer")
+    .optional()
+    .nullable(),
+  isElective:            z.boolean().optional(),
+  isRepeat:              z.boolean().optional(),
+  respectsFacultyPolicy: z.boolean().optional(),
+  overrideNotes: z
+    .string()
+    .trim()
+    .max(255, "Override notes must be at most 255 characters")
+    .optional()
+    .nullable(),
+});
+
 // ============================================================
 // PUBLISHED TIMETABLE SCHEMA
 // PublishedTimetable model: publishId, sessionId, termId,
 //                           publishedBy, publishedAt, notes
 // ============================================================
- 
+
 export const publishedTimetableSchema = z.object({
   sessionId: z
     .number()
@@ -733,14 +1020,15 @@ export const publishedTimetableSchema = z.object({
     .optional()
     .nullable(),
 });
- 
+
 // ============================================================
 // UTILITY — Zod error formatter
 // Used in every API route to return structured error responses.
 // ============================================================
- 
+
 export function formatZodErrors(error: import("zod").ZodError) {
-  return error.errors.map((err) => ({
+  // Zod 4 removed ZodError.errors (v3 alias); only .issues remains.
+  return error.issues.map((err) => ({
     field: err.path.join("."),
     message: err.message,
   }));

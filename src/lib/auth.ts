@@ -1,30 +1,56 @@
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
+import bcrypt from "bcryptjs";
+import { SignJWT, jwtVerify } from "jose";
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback-secret-change-immediately';
+const JWT_SECRET = process.env.JWT_SECRET!;
+
+const secret = new TextEncoder().encode(JWT_SECRET);
 
 export async function hashPassword(password: string): Promise<string> {
   return bcrypt.hash(password, 12);
 }
 
-export async function verifyPassword(password: string, hashedPassword: string): Promise<boolean> {
+export async function verifyPassword(
+  password: string,
+  hashedPassword: string
+): Promise<boolean> {
   return bcrypt.compare(password, hashedPassword);
 }
 
-export function generateToken(userId: number, role: string): string {
-  return jwt.sign({ userId, role }, JWT_SECRET, { expiresIn: '24h' });
+export async function generateToken(
+  userId: number,
+  role: string
+): Promise<string> {
+  return await new SignJWT({
+    userId,
+    role,
+  })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuedAt()
+    .setExpirationTime("24h")
+    .sign(secret);
 }
 
-export function verifyToken(token: string): { userId: number; role: string } | null {
+export async function verifyToken(
+  token: string
+): Promise<{ userId: number; role: string } | null> {
   try {
-    return jwt.verify(token, JWT_SECRET) as { userId: number; role: string };
+    const { payload } = await jwtVerify(token, secret);
+
+    return {
+      userId: Number(payload.userId),
+      role: String(payload.role),
+    };
   } catch {
     return null;
   }
 }
 
-// Generic error response - no sensitive info leaked
-export function createErrorResponse(message: string, status: number = 400) {
+// ------------------------------
+
+export function createErrorResponse(
+  message: string,
+  status: number = 400
+) {
   return {
     success: false,
     message,
@@ -32,7 +58,10 @@ export function createErrorResponse(message: string, status: number = 400) {
   };
 }
 
-export function createSuccessResponse(data: any, message: string = 'Success') {
+export function createSuccessResponse(
+  data: any,
+  message = "Success"
+) {
   return {
     success: true,
     message,

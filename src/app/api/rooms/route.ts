@@ -1,99 +1,104 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import {
-  roomSchema,
-  roomUpdateSchema,
-  formatZodErrors
-} from '@/lib/validation';
+import { roomSchema, roomUpdateSchema, formatZodErrors } from '@/lib/validation';
 
-// Helper: Check if user is authenticated (Any valid role exists)
-function isAuthenticated(request: NextRequest): boolean {
-  const userRole = request.headers.get('x-user-role');
-  return userRole === 'ADMIN' || userRole === 'FACULTY' || userRole === 'STUDENT';
+// Equipment item shape accepted in the request body alongside room fields.
+// Validated manually here rather than via roomEquipmentSchema, since that
+// schema expects a roomId that doesn't exist yet on create.
+interface EquipmentInput {
+  equipmentName: string;
+  quantity: number;
 }
 
-// Helper: Admin auth checking via Proxy Headers
-function isAdmin(request: NextRequest): boolean {
-  const userRole = request.headers.get('x-user-role');
-  return userRole === 'ADMIN';
+function validateEquipmentList(raw: unknown): { valid: EquipmentInput[] | null; error: string | null } {
+  if (raw === undefined) return { valid: [], error: null };
+  if (!Array.isArray(raw)) return { valid: null, error: 'equipment must be an array' };
+
+  const cleaned: EquipmentInput[] = [];
+  for (const item of raw) {
+    if (
+      typeof item !== 'object' || item === null ||
+      typeof (item as any).equipmentName !== 'string' ||
+      (item as any).equipmentName.trim().length === 0 ||
+      (item as any).equipmentName.trim().length > 100 ||
+      typeof (item as any).quantity !== 'number' ||
+      !Number.isInteger((item as any).quantity) ||
+      (item as any).quantity < 1
+    ) {
+      return { valid: null, error: 'Each equipment item requires a non-empty equipmentName (max 100 chars) and a positive integer quantity' };
+    }
+    cleaned.push({
+      equipmentName: (item as any).equipmentName.trim(),
+      quantity: (item as any).quantity,
+    });
+  }
+
+  // Reject duplicate equipment names within the same submission — the DB's
+  // @@unique([roomId, equipmentName]) would catch this too, but a clean
+  // 400 here is more useful than a generic Prisma error.
+  const names = cleaned.map((e) => e.equipmentName.toLowerCase());
+  if (new Set(names).size !== names.length) {
+    return { valid: null, error: 'Duplicate equipment names are not allowed for the same room' };
+  }
+
+  return { valid: cleaned, error: null };
 }
 
-// Helper: Validate numeric ID
-function validateId(id: string | null) {
-  if (!id) return null;
-  const parsed = Number(id);
-  if (isNaN(parsed) || parsed <= 0) return null;
-  return parsed;
-}
-
-//
-// GET /api/rooms - List rooms (🛡️ Secured)
-//
+// GET /api/rooms
+// Optional: ?buildingId=1  ?roomType=lab  ?isActive=true
 export async function GET(request: NextRequest) {
   try {
-    // Auth Check: System internal hai toh bina login access nahi milega
-    if (!isAuthenticated(request)) {
+    const { searchParams } = new URL(request.url);
+    const buildingIdParam = searchParams.get('buildingId');
+    const roomTypeParam   = searchParams.get('roomType');
+    const isActive        = searchParams.get('isActive');
+
+    const VALID_ROOM_TYPES = ['lecture_hall', 'lab', 'seminar_room', 'auditorium'] as const;
+    type ValidRoomType = typeof VALID_ROOM_TYPES[number];
+
+    if (roomTypeParam !== null && !VALID_ROOM_TYPES.includes(roomTypeParam as ValidRoomType)) {
       return NextResponse.json(
-        { success: false, message: 'Authentication required' },
-        { status: 401 }
+        { success: false, message: `Invalid roomType. Must be one of: ${VALID_ROOM_TYPES.join(', ')}` },
+        { status: 400 }
       );
     }
 
-    const { searchParams } = new URL(request.url);
-    const isAvailable = searchParams.get('isAvailable');
-    const type = searchParams.get('type');
-    const buildingId = searchParams.get('buildingId');
-
-    const where: any = {};
-
-    if (isAvailable !== null) {
-      where.isAvailable = isAvailable === 'true';
-    }
-
-    if (type) {
-      // Safe type mapping for filtering
-      let filterType = type;
-      if (type === 'LECTURE_ROOM') filterType = 'LECTURE';
-      where.type = filterType as any;
-    }
-
-    if (buildingId) {
-      const buildingIdNum = Number(buildingId);
-      if (isNaN(buildingIdNum)) {
+    let validBuildingId: number | null = null;
+    if (buildingIdParam !== null) {
+      const parsed = parseInt(buildingIdParam, 10);
+      if (isNaN(parsed) || parsed <= 0) {
         return NextResponse.json(
-          { success: false, message: 'Invalid building ID' },
+          { success: false, message: 'buildingId must be a positive integer' },
           { status: 400 }
         );
       }
-      where.buildingId = buildingIdNum;
+      validBuildingId = parsed;
     }
+
+    const where: Record<string, unknown> = {};
+    if (validBuildingId !== null) where.buildingId = validBuildingId;
+    if (roomTypeParam !== null)   where.roomType   = roomTypeParam;
+    if (isActive !== null)        where.isActive   = isActive === 'true';
 
     const rooms = await prisma.room.findMany({
       where,
-      orderBy: { roomName: 'asc' },
+      orderBy: [{ buildingId: 'asc' }, { roomNumber: 'asc' }],
       include: {
-        building: {
+        building:  { select: { buildingId: true, name: true, code: true } },
+        equipment: { orderBy: { equipmentName: 'asc' } },
+        _count: {
           select: {
-            id: true,
-            buildingName: true
-          }
+            timetableEntries:         true,
+            sectionCourseAssignments: true,
+          },
         },
-        timetables: {
-          where: { isActive: true },
-          select: {
-            id: true,
-            dayOfWeek: true,
-            startTime: true,
-            endTime: true
-          }
-        }
-      }
+      },
     });
 
     return NextResponse.json({
       success: true,
-      data: rooms,
-      count: rooms.length
+      data:    rooms,
+      count:   rooms.length,
     });
   } catch (error) {
     console.error('Get rooms error:', error);
@@ -104,38 +109,36 @@ export async function GET(request: NextRequest) {
   }
 }
 
-//
-// POST /api/rooms - Create room
-//
+// POST /api/rooms
+// Creates a Room with an optional nested equipment list in a single
+// Prisma nested write (not a manual transaction — this is the idiomatic
+// Prisma pattern for "create parent with children in one call").
 export async function POST(request: NextRequest) {
   try {
-    if (!isAdmin(request)) {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const body = await request.json();
-    const validation = roomSchema.safeParse(body);
 
+    const validation = roomSchema.safeParse(body);
     if (!validation.success) {
       return NextResponse.json(
-        {
-          success: false,
-          message: 'Validation failed',
-          errors: formatZodErrors(validation.error)
-        },
+        { success: false, message: 'Validation failed', errors: formatZodErrors(validation.error) },
         { status: 400 }
       );
     }
 
     const data = validation.data;
 
-    const building = await prisma.building.findUnique({
-      where: { id: data.buildingId }
-    });
+    const { valid: equipment, error: equipmentError } = validateEquipmentList((body as any).equipment);
+    if (equipmentError) {
+      return NextResponse.json(
+        { success: false, message: equipmentError },
+        { status: 400 }
+      );
+    }
 
+    // Verify building exists
+    const building = await prisma.building.findUnique({
+      where: { buildingId: data.buildingId },
+    });
     if (!building) {
       return NextResponse.json(
         { success: false, message: 'Building not found' },
@@ -143,51 +146,48 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Composite uniqueness: roomNumber must be unique WITHIN this building,
+    // not globally — the same number can exist in a different building.
     const existing = await prisma.room.findFirst({
-      where: {
-        buildingId: data.buildingId,
-        roomNumber: data.roomNumber
-      }
+      where: { buildingId: data.buildingId, roomNumber: data.roomNumber },
     });
-
     if (existing) {
       return NextResponse.json(
-        {
-          success: false,
-          message: 'Room number already exists in this building'
-        },
+        { success: false, message: 'A room with this number already exists in the selected building' },
         { status: 409 }
       );
     }
 
-    // 🎯 FIX: Map LECTURE_ROOM to LECTURE for schema.prisma
-    let dbRoomType: 'LECTURE' | 'LAB' = 'LECTURE';
-    if (data.type === 'LAB') {
-      dbRoomType = 'LAB';
-    } else if (data.type === 'LECTURE_ROOM' || (data.type as string) === 'LECTURE') {
-      dbRoomType = 'LECTURE';
-    }
+    try {
+      const room = await prisma.room.create({
+        data: {
+          roomNumber: data.roomNumber,
+          buildingId: data.buildingId,
+          roomType:   data.roomType,
+          capacity:   data.capacity,
+          ...(equipment && equipment.length > 0 && {
+            equipment: { create: equipment },
+          }),
+        },
+        include: {
+          building:  { select: { buildingId: true, name: true, code: true } },
+          equipment: { orderBy: { equipmentName: 'asc' } },
+        },
+      });
 
-    const room = await prisma.room.create({
-      data: {
-        buildingId: data.buildingId,
-        roomName: data.roomName,
-        roomNumber: data.roomNumber,
-        capacity: data.capacity,
-        type: dbRoomType, // 👈 Handled dynamically
-        floorNumber: data.floorNumber ?? 1,
-        equipment: data.equipment
+      return NextResponse.json(
+        { success: true, message: 'Room created successfully', data: room },
+        { status: 201 }
+      );
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        return NextResponse.json(
+          { success: false, message: 'A room with this number already exists in the selected building' },
+          { status: 409 }
+        );
       }
-    });
-
-    return NextResponse.json(
-      {
-        success: true,
-        message: 'Room created successfully',
-        data: room
-      },
-      { status: 201 }
-    );
+      throw e;
+    }
   } catch (error) {
     console.error('Create room error:', error);
     return NextResponse.json(
@@ -197,33 +197,27 @@ export async function POST(request: NextRequest) {
   }
 }
 
-//
-// PUT /api/rooms - Update room
-//
+// PUT /api/rooms?id=
+// Updates room fields and, if an equipment array is provided, fully
+// reconciles the equipment set (delete-then-recreate inside a
+// transaction) since PUT receives the complete desired equipment list,
+// not an incremental diff.
 export async function PUT(request: NextRequest) {
   try {
-    if (!isAdmin(request)) {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const { searchParams } = new URL(request.url);
-    const roomId = validateId(searchParams.get('id'));
+    const id = searchParams.get('id');
 
-    if (!roomId) {
+    if (!id || isNaN(parseInt(id, 10)) || parseInt(id, 10) <= 0) {
       return NextResponse.json(
-        { success: false, message: 'Valid room ID required' },
+        { success: false, message: 'Valid Room ID required' },
         { status: 400 }
       );
     }
 
-    const existingRoom = await prisma.room.findUnique({
-      where: { id: roomId }
-    });
+    const roomId = parseInt(id, 10);
 
-    if (!existingRoom) {
+    const existing = await prisma.room.findUnique({ where: { roomId } });
+    if (!existing) {
       return NextResponse.json(
         { success: false, message: 'Room not found' },
         { status: 404 }
@@ -232,86 +226,103 @@ export async function PUT(request: NextRequest) {
 
     const body = await request.json();
     const validation = roomUpdateSchema.safeParse(body);
-
     if (!validation.success) {
       return NextResponse.json(
-        {
-          success: false,
-          message: 'Validation failed',
-          errors: formatZodErrors(validation.error)
-        },
+        { success: false, message: 'Validation failed', errors: formatZodErrors(validation.error) },
         { status: 400 }
       );
     }
 
     const data = validation.data;
 
-    // Target building check karein agar buildingId pass ho rahi ho
-    const targetBuildingId = data.buildingId ?? existingRoom.buildingId;
-    const targetRoomNumber = data.roomNumber ?? existingRoom.roomNumber;
+    const equipmentProvided = (body as any).equipment !== undefined;
+    const { valid: equipment, error: equipmentError } = validateEquipmentList((body as any).equipment);
+    if (equipmentError) {
+      return NextResponse.json(
+        { success: false, message: equipmentError },
+        { status: 400 }
+      );
+    }
 
-    if (data.buildingId !== undefined) {
-      const buildingExists = await prisma.building.findUnique({
-        where: { id: data.buildingId }
-      });
-      if (!buildingExists) {
+    // Verify new building exists if buildingId is changing
+    const targetBuildingId = data.buildingId ?? existing.buildingId;
+    if (data.buildingId !== undefined && data.buildingId !== existing.buildingId) {
+      const building = await prisma.building.findUnique({ where: { buildingId: data.buildingId } });
+      if (!building) {
         return NextResponse.json(
-          { success: false, message: 'Target building not found' },
+          { success: false, message: 'Building not found' },
           { status: 404 }
         );
       }
     }
 
-    // Dynamic duplicate check (Current block ya shifted block dono ke liye safe)
-    if (data.roomNumber !== undefined || data.buildingId !== undefined) {
+    // Composite uniqueness check if buildingId or roomNumber is changing
+    const targetRoomNumber = data.roomNumber ?? existing.roomNumber;
+    if (data.buildingId !== undefined || data.roomNumber !== undefined) {
       const duplicate = await prisma.room.findFirst({
         where: {
           buildingId: targetBuildingId,
           roomNumber: targetRoomNumber,
-          NOT: { id: roomId }
-        }
+          NOT: { roomId },
+        },
       });
-
       if (duplicate) {
         return NextResponse.json(
-          {
-            success: false,
-            message: 'Room number already exists in the target building'
-          },
+          { success: false, message: 'Another room with this number already exists in the selected building' },
           { status: 409 }
         );
       }
     }
 
-    // 🎯 FIX: Map type update safely if provided
-    let dbUpdateType: 'LECTURE' | 'LAB' | undefined = undefined;
-    if (data.type !== undefined) {
-      if (data.type === 'LAB') {
-        dbUpdateType = 'LAB';
-      } else {
-        dbUpdateType = 'LECTURE';
+    try {
+      const room = await prisma.$transaction(async (tx) => {
+        const updated = await tx.room.update({
+          where: { roomId },
+          data: {
+            ...(data.roomNumber !== undefined && { roomNumber: data.roomNumber }),
+            ...(data.buildingId !== undefined && { buildingId: data.buildingId }),
+            ...(data.roomType   !== undefined && { roomType:   data.roomType }),
+            ...(data.capacity   !== undefined && { capacity:   data.capacity }),
+            ...(data.isActive   !== undefined && { isActive:   data.isActive }),
+          },
+        });
+
+        // Full reconciliation: PUT carries the complete desired equipment
+        // list, so replace the existing set rather than diffing it.
+        if (equipmentProvided) {
+          await tx.roomEquipment.deleteMany({ where: { roomId } });
+          if (equipment && equipment.length > 0) {
+            await tx.roomEquipment.createMany({
+              data: equipment.map((e) => ({ roomId, equipmentName: e.equipmentName, quantity: e.quantity })),
+            });
+          }
+        }
+
+        return updated;
+      });
+
+      const result = await prisma.room.findUnique({
+        where: { roomId: room.roomId },
+        include: {
+          building:  { select: { buildingId: true, name: true, code: true } },
+          equipment: { orderBy: { equipmentName: 'asc' } },
+        },
+      });
+
+      return NextResponse.json({
+        success: true,
+        message: 'Room updated successfully',
+        data:    result,
+      });
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        return NextResponse.json(
+          { success: false, message: 'Another room with this number already exists in the selected building' },
+          { status: 409 }
+        );
       }
+      throw e;
     }
-
-    const room = await prisma.room.update({
-      where: { id: roomId },
-      data: {
-        ...(data.buildingId !== undefined && { buildingId: data.buildingId }),
-        ...(data.roomName !== undefined && { roomName: data.roomName }),
-        ...(data.roomNumber !== undefined && { roomNumber: data.roomNumber }),
-        ...(data.capacity !== undefined && { capacity: data.capacity }),
-        ...(dbUpdateType !== undefined && { type: dbUpdateType }), // 👈 Clean Enum Mapping used here
-        ...(data.floorNumber !== undefined && { floorNumber: data.floorNumber }),
-        ...(data.equipment !== undefined && { equipment: data.equipment }),
-        ...(data.isAvailable !== undefined && { isAvailable: data.isAvailable })
-      }
-    });
-
-    return NextResponse.json({
-      success: true,
-      message: 'Room updated successfully',
-      data: room
-    });
   } catch (error) {
     console.error('Update room error:', error);
     return NextResponse.json(
@@ -321,70 +332,84 @@ export async function PUT(request: NextRequest) {
   }
 }
 
-//
-// DELETE /api/rooms - Soft delete
-//
+// DELETE /api/rooms?id= — hard delete with dependency guard
 export async function DELETE(request: NextRequest) {
   try {
-    if (!isAdmin(request)) {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const { searchParams } = new URL(request.url);
-    const roomId = validateId(searchParams.get('id'));
+    const id = searchParams.get('id');
 
-    if (!roomId) {
+    if (!id || isNaN(parseInt(id, 10)) || parseInt(id, 10) <= 0) {
       return NextResponse.json(
-        { success: false, message: 'Valid room ID required' },
+        { success: false, message: 'Valid Room ID required' },
         { status: 400 }
       );
     }
 
-    const existingRoom = await prisma.room.findUnique({
-      where: { id: roomId }
+    const roomId = parseInt(id, 10);
+
+    const existing = await prisma.room.findUnique({
+      where: { roomId },
+      include: {
+        _count: {
+          select: {
+            timetableEntries:         true,
+            sectionCourseAssignments: true,
+          },
+        },
+      },
     });
 
-    if (!existingRoom) {
+    if (!existing) {
       return NextResponse.json(
         { success: false, message: 'Room not found' },
         { status: 404 }
       );
     }
 
-    const activeTimetable = await prisma.timetable.findFirst({
-      where: {
-        roomId: roomId,
-        isActive: true
-      }
-    });
+    const c = existing._count;
+    const blockers: string[] = [];
+    if (c.timetableEntries         > 0) blockers.push(`${c.timetableEntries} timetable entry/entries`);
+    if (c.sectionCourseAssignments > 0) blockers.push(`${c.sectionCourseAssignments} section assignment(s)`);
 
-    if (activeTimetable) {
+    if (blockers.length > 0) {
       return NextResponse.json(
         {
           success: false,
-          message: 'Cannot deactivate room with active timetable assignments'
+          message: `Cannot delete room: it is still linked to ${blockers.join(', ')}.`,
         },
         { status: 409 }
       );
     }
 
-    const room = await prisma.room.update({
-      where: { id: roomId },
-      data: { isAvailable: false }
-    });
+    try {
+      await prisma.$transaction(async (tx) => {
+        // Equipment is owned data — cascade it before the room delete.
+        await tx.roomEquipment.deleteMany({ where: { roomId } });
+        await tx.room.delete({ where: { roomId } });
+      });
+    } catch (e: any) {
+      // P2003: a timetable/section assignment FK appeared in the race
+      // window between the _count check above and this delete.
+      if (e?.code === 'P2003') {
+        return NextResponse.json(
+          {
+            success: false,
+            message: 'Cannot delete room: it was just assigned in a schedule. Please refresh and try again.',
+          },
+          { status: 409 }
+        );
+      }
+      throw e;
+    }
 
     return NextResponse.json({
       success: true,
-      message: 'Room deactivated successfully',
-      data: room
+      message: 'Room deleted successfully',
     });
   } catch (error) {
     console.error('Delete room error:', error);
     return NextResponse.json(
-      { success: false, message: 'Failed to deactivate room' },
+      { success: false, message: 'Failed to delete room' },
       { status: 500 }
     );
   }

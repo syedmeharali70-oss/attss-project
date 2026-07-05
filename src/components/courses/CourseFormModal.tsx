@@ -1,55 +1,106 @@
-'use client';
+"use client";
 
-import React, { useState, useEffect } from 'react';
-import { X, Loader2, Plus } from 'lucide-react';
+import React, { useState, useEffect } from "react";
+import { X, Loader2, Plus } from "lucide-react";
 
-interface CourseFormModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-  onSuccess: () => void;
-  courseToEdit?: any;
+interface Department {
+  departmentId: number;
+  name:         string;
+  code:         string;
 }
 
-export default function CourseFormModal({ isOpen, onClose, onSuccess, courseToEdit }: CourseFormModalProps) {
+interface Course {
+  courseId:              number;
+  departmentId:          number;
+  code:                  string;
+  name:                  string;
+  creditTheory:          number;
+  creditLab:             number;
+  courseType:            "pure_theory" | "hybrid" | "pure_practical" | "short_course";
+  requiredEquipment:     string | null;
+  maxStudentsPerSession: number;
+  isActive:              boolean;
+}
+
+interface CourseFormModalProps {
+  isOpen:        boolean;
+  onClose:       () => void;
+  onSuccess:     () => void;
+  courseToEdit?: Course | null;
+}
+
+const COURSE_TYPES = [
+  { value: "pure_theory",   label: "Pure Theory" },
+  { value: "hybrid",        label: "Hybrid (Theory + Lab)" },
+  { value: "pure_practical", label: "Pure Practical" },
+  { value: "short_course",  label: "Short Course" },
+] as const;
+
+export default function CourseFormModal({
+  isOpen,
+  onClose,
+  onSuccess,
+  courseToEdit,
+}: CourseFormModalProps) {
   const [formData, setFormData] = useState({
-    courseCode: '',
-    courseName: '',
-    department: '',
-    creditHours: 3,
-    theoryHoursPerWeek: 3,
-    labHoursPerWeek: 0,
-    requiresLab: false,
-    requiredEquipment: '',
-    maxStudentsPerSession: 60
+    departmentId:          0,
+    code:                  "",
+    name:                  "",
+    creditTheory:          3,
+    creditLab:             0,
+    courseType:            "pure_theory" as Course["courseType"],
+    requiredEquipment:     "",
+    maxStudentsPerSession: 60,
   });
 
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [loading,     setLoading]     = useState(false);
+  const [error,       setError]       = useState<string | null>(null);
 
+  // Fetch departments on modal open
+  useEffect(() => {
+    if (!isOpen) return;
+    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
+    const token = match ? match[2] : "";
+    const role  = localStorage.getItem("role") || "ADMIN";
+
+    fetch("/api/departments", {
+      headers: { Authorization: `Bearer ${token}`, "x-user-role": role },
+    })
+      .then((r) => r.json())
+      .then((res) => { if (res.success) setDepartments(res.data); })
+      .catch(() => setDepartments([]));
+  }, [isOpen]);
+
+  // Auto-adjust credit defaults when courseType changes
+  const handleCourseTypeChange = (type: Course["courseType"]) => {
+    setFormData((prev) => ({
+      ...prev,
+      courseType: type,
+      creditTheory: type === "pure_practical" ? 0 : (type === "short_course" ? 2 : prev.creditTheory),
+      creditLab:    (type === "pure_theory" || type === "short_course") ? 0 : prev.creditLab,
+    }));
+  };
+
+  // Sync form on edit/open
   useEffect(() => {
     if (courseToEdit) {
       setFormData({
-        courseCode: courseToEdit.courseCode,
-        courseName: courseToEdit.courseName,
-        department: courseToEdit.department,
-        creditHours: courseToEdit.creditHours,
-        theoryHoursPerWeek: courseToEdit.theoryHoursPerWeek,
-        labHoursPerWeek: courseToEdit.labHoursPerWeek,
-        requiresLab: courseToEdit.requiresLab,
-        requiredEquipment: courseToEdit.requiredEquipment || '',
-        maxStudentsPerSession: courseToEdit.maxStudentsPerSession || 60
+        departmentId:          courseToEdit.departmentId,
+        code:                  courseToEdit.code,
+        name:                  courseToEdit.name,
+        creditTheory:          courseToEdit.creditTheory,
+        creditLab:             courseToEdit.creditLab,
+        courseType:            courseToEdit.courseType,
+        requiredEquipment:     courseToEdit.requiredEquipment ?? "",
+        maxStudentsPerSession: courseToEdit.maxStudentsPerSession,
       });
     } else {
       setFormData({
-        courseCode: '',
-        courseName: '',
-        department: '',
-        creditHours: 3,
-        theoryHoursPerWeek: 3,
-        labHoursPerWeek: 0,
-        requiresLab: false,
-        requiredEquipment: '',
-        maxStudentsPerSession: 60
+        departmentId: 0, code: "", name: "",
+        creditTheory: 3, creditLab: 0,
+        courseType: "pure_theory",
+        requiredEquipment: "", maxStudentsPerSession: 60,
       });
     }
   }, [courseToEdit, isOpen]);
@@ -61,52 +112,71 @@ export default function CourseFormModal({ isOpen, onClose, onSuccess, courseToEd
     setLoading(true);
     setError(null);
 
-    const url = courseToEdit ? `/api/courses?id=${courseToEdit.id}` : '/api/courses';
-    const method = courseToEdit ? 'PUT' : 'POST';
+    if (!formData.departmentId) {
+      setError("Please select a department.");
+      setLoading(false);
+      return;
+    }
 
-    const getAuthToken = () => {
-      if (typeof window === 'undefined') return '';
-      const match = document.cookie.match(new RegExp('(^| )token=([^;]+)'));
-      return match ? match[2] : '';
-    };
+    const url    = courseToEdit ? `/api/courses?id=${courseToEdit.courseId}` : "/api/courses";
+    const method = courseToEdit ? "PUT" : "POST";
 
     try {
-      const token = getAuthToken();
+      const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
+      const token = match ? match[2] : "";
+      const role  = localStorage.getItem("role") || "ADMIN";
+
+      const payload: Record<string, unknown> = {
+        departmentId:          formData.departmentId,
+        code:                  formData.code.trim().toUpperCase(),
+        name:                  formData.name.trim(),
+        creditTheory:          Number(formData.creditTheory),
+        creditLab:             Number(formData.creditLab),
+        courseType:            formData.courseType,
+        maxStudentsPerSession: Number(formData.maxStudentsPerSession),
+      };
+
+      if (formData.requiredEquipment.trim()) {
+        payload.requiredEquipment = formData.requiredEquipment.trim();
+      } else if (courseToEdit) {
+        payload.requiredEquipment = null;
+      }
+
       const response = await fetch(url, {
         method,
         headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
+          "Content-Type": "application/json",
+          Authorization:  `Bearer ${token}`,
+          "x-user-role":  role,
         },
-        body: JSON.stringify(formData)
+        body: JSON.stringify(payload),
       });
 
       const resData = await response.json();
-
-      if (!resData.success) {
-        throw new Error(resData.message || 'Validation failed.');
+      if (!response.ok || !resData.success) {
+        throw new Error(resData.message || "Failed to save course.");
       }
 
       onSuccess();
       onClose();
     } catch (err: any) {
-      setError(err.message || 'Something went wrong');
+      setError(err.message || "An error occurred while saving the course.");
     } finally {
       setLoading(false);
     }
   };
 
+  const isPractical = formData.courseType === "pure_practical";
+  const isTheory    = formData.courseType === "pure_theory" || formData.courseType === "short_course";
+
   return (
     <div className="fixed inset-0 bg-gray-900/30 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.08)] max-w-lg w-full overflow-hidden border border-gray-100 animate-in fade-in zoom-in-95 duration-150 text-gray-700">
-        
-        {/* Clean Header Match */}
+      <div className="bg-white rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.08)] max-w-lg w-full overflow-hidden border border-gray-100 text-gray-700">
+
         <div className="px-6 py-4 border-b border-gray-50 flex justify-between items-center bg-white">
-          <div>
-            <h3 className="text-[14px] font-bold text-gray-950">
-              {courseToEdit ? 'Edit Course Settings' : 'Add New Subject'}
-            </h3>
-          </div>
+          <h3 className="text-[14px] font-bold text-gray-950">
+            {courseToEdit ? "Edit Course" : "Create New Course"}
+          </h3>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors">
             <X size={18} />
           </button>
@@ -119,116 +189,143 @@ export default function CourseFormModal({ isOpen, onClose, onSuccess, courseToEd
             </div>
           )}
 
+          {/* Department */}
+          <div>
+            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+              Department *
+            </label>
+            <select
+              required
+              value={formData.departmentId}
+              onChange={(e) => setFormData({ ...formData, departmentId: Number(e.target.value) })}
+              className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF] transition-all"
+            >
+              <option value={0} disabled>Select a department</option>
+              {departments.map((d) => (
+                <option key={d.departmentId} value={d.departmentId}>
+                  {d.code} — {d.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Code + Name */}
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Course Code *</label>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Course Code *
+              </label>
               <input
                 type="text"
                 required
-                placeholder="e.g., CS-101"
-                disabled={!!courseToEdit}
-                value={formData.courseCode}
-                onChange={(e) => setFormData({ ...formData, courseCode: e.target.value.toUpperCase() })}
-                className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800 disabled:opacity-50"
+                placeholder="e.g., CS101"
+                value={formData.code}
+                onChange={(e) => setFormData({ ...formData, code: e.target.value })}
+                className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
               />
             </div>
             <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Department *</label>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Course Type *
+              </label>
+              <select
+                required
+                value={formData.courseType}
+                onChange={(e) => handleCourseTypeChange(e.target.value as Course["courseType"])}
+                className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF] transition-all"
+              >
+                {COURSE_TYPES.map((t) => (
+                  <option key={t.value} value={t.value}>{t.label}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Full name */}
+          <div>
+            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+              Course Name *
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="e.g., Data Structures & Algorithms"
+              value={formData.name}
+              onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+              className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
+            />
+          </div>
+
+          {/* Credits */}
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Theory Credits *
+              </label>
+              <input
+                type="number"
+                required
+                min={0}
+                max={6}
+                value={formData.creditTheory}
+                disabled={isPractical}
+                onChange={(e) => setFormData({ ...formData, creditTheory: Number(e.target.value) })}
+                className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800 disabled:bg-gray-50 disabled:text-gray-400"
+              />
+              {isPractical && (
+                <p className="text-[11px] text-gray-400 mt-1">Pure practical — theory credits locked to 0</p>
+              )}
+            </div>
+            <div>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Lab Credits *
+              </label>
+              <input
+                type="number"
+                required
+                min={0}
+                max={6}
+                value={formData.creditLab}
+                disabled={isTheory}
+                onChange={(e) => setFormData({ ...formData, creditLab: Number(e.target.value) })}
+                className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800 disabled:bg-gray-50 disabled:text-gray-400"
+              />
+              {isTheory && (
+                <p className="text-[11px] text-gray-400 mt-1">Theory/short course — lab credits locked to 0</p>
+              )}
+            </div>
+          </div>
+
+          {/* Max students + Equipment */}
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Max Students/Session *
+              </label>
+              <input
+                type="number"
+                required
+                min={1}
+                value={formData.maxStudentsPerSession}
+                onChange={(e) => setFormData({ ...formData, maxStudentsPerSession: Number(e.target.value) })}
+                className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
+              />
+            </div>
+            <div>
+              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+                Required Equipment <span className="text-gray-400 font-normal normal-case">(optional)</span>
+              </label>
               <input
                 type="text"
-                required
-                placeholder="e.g., Computer Science"
-                value={formData.department}
-                onChange={(e) => setFormData({ ...formData, department: e.target.value })}
+                placeholder="e.g., Computers, Projector"
+                value={formData.requiredEquipment}
+                onChange={(e) => setFormData({ ...formData, requiredEquipment: e.target.value })}
                 className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
               />
             </div>
           </div>
 
-          <div>
-            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Course Title Name *</label>
-            <input
-              type="text"
-              required
-              placeholder="e.g., Programming Fundamentals"
-              value={formData.courseName}
-              onChange={(e) => setFormData({ ...formData, courseName: e.target.value })}
-              className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] transition-all text-gray-800"
-            />
-          </div>
-
-          <div className="grid grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Credit Hours</label>
-              <input
-                type="number"
-                min={1}
-                max={6}
-                value={formData.creditHours}
-                onChange={(e) => setFormData({ ...formData, creditHours: Number(e.target.value) })}
-                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-[13px] font-medium focus:outline-none focus:border-[#3B96FF]"
-              />
-            </div>
-            <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Theory Hours</label>
-              <input
-                type="number"
-                min={0}
-                value={formData.theoryHoursPerWeek}
-                onChange={(e) => setFormData({ ...formData, theoryHoursPerWeek: Number(e.target.value) })}
-                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-[13px] font-medium focus:outline-none focus:border-[#3B96FF]"
-              />
-            </div>
-            <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Lab Hours</label>
-              <input
-                type="number"
-                min={0}
-                value={formData.labHoursPerWeek}
-                onChange={(e) => setFormData({ ...formData, labHoursPerWeek: Number(e.target.value) })}
-                className="w-full px-3 py-2 border border-gray-200 rounded-xl text-[13px] font-medium focus:outline-none focus:border-[#3B96FF]"
-              />
-            </div>
-          </div>
-
-          <div className="bg-gray-50/50 p-4 rounded-xl flex items-center justify-between border border-gray-100">
-            <div>
-              <span className="block text-[13px] font-bold text-gray-900">Requires Laboratory</span>
-              <span className="block text-[11px] text-gray-400 font-medium mt-0.5">Toggle context setup if lab facilities are needed</span>
-            </div>
-            <input
-              type="checkbox"
-              checked={formData.requiresLab}
-              onChange={(e) => setFormData({ ...formData, requiresLab: e.target.checked, labHoursPerWeek: e.target.checked ? 3 : 0 })}
-              className="w-4 h-4 rounded border-gray-300 focus:ring-[#3B96FF] accent-[#3B96FF] cursor-pointer"
-            />
-          </div>
-
-          {formData.requiresLab && (
-            <div>
-              <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Required Equipment</label>
-              <textarea
-                placeholder="e.g., Core specifications, compilers..."
-                value={formData.requiredEquipment}
-                onChange={(e) => setFormData({ ...formData, requiredEquipment: e.target.value })}
-                className="w-full px-4 py-2 border border-gray-200 rounded-xl text-[13px] font-medium focus:outline-none focus:border-[#3B96FF] h-20 resize-none"
-              />
-            </div>
-          )}
-
-          <div>
-            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">Max Capacity Size</label>
-            <input
-              type="number"
-              min={10}
-              max={150}
-              value={formData.maxStudentsPerSession}
-              onChange={(e) => setFormData({ ...formData, maxStudentsPerSession: Number(e.target.value) })}
-              className="w-full px-4 py-2 border border-gray-200 rounded-xl text-[13px] font-medium focus:outline-none focus:border-[#3B96FF]"
-            />
-          </div>
-
-          <div className="flex justify-end gap-3 pt-4 border-t border-gray-50 bg-white">
+          <div className="flex justify-end gap-3 pt-4 border-t border-gray-50">
             <button
               type="button"
               onClick={onClose}
@@ -242,7 +339,7 @@ export default function CourseFormModal({ isOpen, onClose, onSuccess, courseToEd
               className="px-5 py-2 bg-[#3B96FF] text-white rounded-xl text-[13px] font-bold hover:bg-[#2585FA] shadow-[0_4px_12px_rgba(59,150,255,0.15)] transition-all flex items-center gap-2"
             >
               {loading ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
-              <span>{courseToEdit ? 'Save Changes' : 'Create Course'}</span>
+              <span>{courseToEdit ? "Save Changes" : "Create Course"}</span>
             </button>
           </div>
         </form>

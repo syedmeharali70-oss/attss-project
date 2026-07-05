@@ -13,7 +13,18 @@ import {
   DoorOpen,
   Users,
   Layers,
-  Landmark // 🛠️ Added for Buildings architectural representation node
+  Landmark,
+  BookMarked,
+  GraduationCap,
+  ListChecks,
+  BadgeCheck,
+  CalendarCog,
+  CalendarDays,
+  Clock,
+  CalendarCheck,
+  GitMerge,
+  BrainCircuit,
+  SlidersHorizontal 
 } from "lucide-react";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -25,11 +36,24 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   // 📄 Define menu items with explicit FLAT URL roles definitions
   const allMenuItems = [
     { name: "Overview", href: "/dashboard", icon: LayoutDashboard, roles: ["ADMIN", "FACULTY", "STUDENT"] },
+    { name: "Departments", href: "/departments", icon: Landmark, roles: ["ADMIN"] },
+    { name: "Programs", href: "/programs", icon: BookMarked, roles: ["ADMIN"] },
+    { name: "Curricula", href: "/curricula", icon: GraduationCap, roles: ["ADMIN"] },
+    { name: "Courses", href: "/courses", icon: BookOpen, roles: ["ADMIN"] },
+    { name: "Curriculum Courses", href: "/curriculum-courses", icon: ListChecks, roles: ["ADMIN"] },  
+    { name: "Faculty Management", href: "/faculty", icon: Users, roles: ["ADMIN"] },
+    { name: "Faculty Expertise", href: "/faculty-course-expertise", icon: BadgeCheck, roles: ["ADMIN"] },
     { name: "Buildings Management", href: "/buildings", icon: Landmark, roles: ["ADMIN"] }, // 🛠️ ADDED: Buildings configuration node
     { name: "Rooms Management", href: "/rooms", icon: DoorOpen, roles: ["ADMIN"] },
-    { name: "Courses", href: "/courses", icon: BookOpen, roles: ["ADMIN"] },
-    { name: "Sections", href: "/sections", icon: Layers, roles: ["ADMIN"] }, 
-    { name: "Faculty Management", href: "/faculty", icon: Users, roles: ["ADMIN"] }, 
+    { name: "Sections", href: "/sections", icon: Layers, roles: ["ADMIN"] },
+    { name: "Session Rules", href: "/course-session-rules", icon: CalendarCog, roles: ["ADMIN"] }, 
+    { name: "Academic Terms", href: "/academic-terms", icon: CalendarDays, roles: ["ADMIN"] },
+    { name: "Time Slots", href: "/time-slots", icon: Clock, roles: ["ADMIN"] }, 
+    { name: "Faculty Availability", href: "/faculty-availability", icon: CalendarCheck, roles: ["ADMIN"] },
+    { name: "Prerequisites", href: "/course-prerequisites", icon: GitMerge, roles: ["ADMIN"] },
+    { name: "Scheduling Sessions", href: "/scheduling-sessions", icon: BrainCircuit, roles: ["ADMIN"] },
+    { name: "Constraint Config", href: "/soft-constraint-configs", icon: SlidersHorizontal, roles: ["ADMIN"] },
+    { name: "Course Assignments", href: "/section-course-assignments", icon: BookOpen, roles: ["ADMIN"] },
     { name: "Register User", href: "/register", icon: UserPlus, roles: ["ADMIN"] },
     { name: "My Schedule", href: "/faculty-schedule", icon: UserCheck, roles: ["FACULTY"] },
     { name: "Timetable", href: "/timetable", icon: Calendar, roles: ["ADMIN", "STUDENT"] },
@@ -49,7 +73,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     // 🚨 1. STRICT DIRECT URL HACKING GUARD (For Admin-Only Pages)
     // Agar koi bhi direct address bar mein yeh links daale aur woh ADMIN na ho, toh block karo
-    const adminOnlyPaths = ["/register", "/courses", "/rooms", "/faculty", "/sections", "/buildings"]; // 🛠️ UPDATED: Added /buildings path to security perimeter guard
+    const adminOnlyPaths = ["/register", "/departments", "/programs", "/curricula", "/courses", "/curriculum-courses", "/faculty", "/faculty-course-expertise", "/buildings", "/rooms", "/sections", "/course-session-rules", "/academic-terms", "/time-slots", "/faculty-availability", "/course-prerequisites", "/scheduling-sessions", "/soft-constraint-configs", "/section-course-assignments"]; // 🛠️ UPDATED: Added /buildings path to security perimeter guard
     if (adminOnlyPaths.includes(pathname)) {
       if (role !== "ADMIN") {
         console.warn(`🚨 Security Violation! ${role} blocked from Admin path: ${pathname}`);

@@ -1,140 +1,176 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { sectionSchema, formatZodErrors } from '@/lib/validation';
+import { sectionSchema, sectionUpdateSchema, formatZodErrors } from '@/lib/validation';
 
-// GET /api/sections - List all sections
+// GET /api/sections
+// Optional: ?curriculumId=1  ?semesterNumber=3  ?isActive=true
 export async function GET(request: NextRequest) {
   try {
-    const userRole = request.headers.get('x-user-role');
-    
-    // 🛡️ Secure Authentication Shield
-    if (!userRole || !['ADMIN', 'FACULTY', 'STUDENT'].includes(userRole)) {
-      return NextResponse.json(
-        { success: false, message: 'Authentication verification required' },
-        { status: 401 }
-      );
+    const { searchParams } = new URL(request.url);
+    const curriculumIdParam  = searchParams.get('curriculumId');
+    const semesterNumberParam = searchParams.get('semesterNumber');
+    const isActive            = searchParams.get('isActive');
+
+    let validCurriculumId: number | null = null;
+    if (curriculumIdParam !== null) {
+      const parsed = parseInt(curriculumIdParam, 10);
+      if (isNaN(parsed) || parsed <= 0) {
+        return NextResponse.json(
+          { success: false, message: 'curriculumId must be a positive integer' },
+          { status: 400 }
+        );
+      }
+      validCurriculumId = parsed;
     }
 
-    const { searchParams } = new URL(request.url);
-    const isActive = searchParams.get('isActive');
-    const program = searchParams.get('program');
-    const semester = searchParams.get('semester');
+    let validSemesterNumber: number | null = null;
+    if (semesterNumberParam !== null) {
+      const parsed = parseInt(semesterNumberParam, 10);
+      if (isNaN(parsed) || parsed <= 0) {
+        return NextResponse.json(
+          { success: false, message: 'semesterNumber must be a positive integer' },
+          { status: 400 }
+        );
+      }
+      validSemesterNumber = parsed;
+    }
 
-    const where: any = {};
-    if (isActive !== null) where.isActive = isActive === 'true';
-    if (program) where.program = program;
-    if (semester) where.semester = parseInt(semester);
+    const where: Record<string, unknown> = {};
+    if (validCurriculumId !== null)  where.curriculumId  = validCurriculumId;
+    if (validSemesterNumber !== null) where.semesterNumber = validSemesterNumber;
+    if (isActive !== null)           where.isActive       = isActive === 'true';
 
     const sections = await prisma.section.findMany({
       where,
       orderBy: [
-        { program: 'asc' },
-        { semester: 'asc' },
-        { sectionName: 'asc' }
+        { curriculumId:  'asc' },
+        { semesterNumber: 'asc' },
+        { sectionLabel:  'asc' },
       ],
       include: {
-        sectionCourses: { 
-          include: {
-            course: true,
-            assignedFaculty: { // 🛠️ FIXED: 'faculty' ko replace kiya 'assignedFaculty' se schema k mutabiq
-              include: {
-                user: {
-                  select: { name: true }
-                }
-              }
-            }
-          }
+        curriculum: {
+          select: {
+            curriculumId: true,
+            versionLabel: true,
+            program: { select: { programId: true, name: true, code: true } },
+          },
         },
-        timetables: { 
-          where: { isActive: true },
-          include: {
-            course: true,
-            room: true,
-            faculty: {
-              include: {
-                user: {
-                  select: { name: true }
-                }
-              }
-            }
-          }
-        }
-      }
+        _count: {
+          select: {
+            timetableEntries:         true,
+            sectionCourseAssignments: true,
+          },
+        },
+      },
     });
 
     return NextResponse.json({
       success: true,
-      data: sections,
-      count: sections.length
+      data:    sections,
+      count:   sections.length,
     });
   } catch (error) {
     console.error('Get sections error:', error);
     return NextResponse.json(
-      { success: false, message: 'Failed to fetch sections array layers' },
+      { success: false, message: 'Failed to fetch sections' },
       { status: 500 }
     );
   }
 }
 
-// POST /api/sections - Create section
+// POST /api/sections
 export async function POST(request: NextRequest) {
   try {
-    const userRole = request.headers.get('x-user-role');
-    
-    if (userRole !== 'ADMIN') {
-      return NextResponse.json(
-        { success: false, message: 'Admin access authentication required' },
-        { status: 403 }
-      );
-    }
-
     const body = await request.json();
-    
+
     const validation = sectionSchema.safeParse(body);
     if (!validation.success) {
       return NextResponse.json(
-        { 
-          success: false, 
-          message: 'Validation failed',
-          errors: formatZodErrors(validation.error)
-        },
+        { success: false, message: 'Validation failed', errors: formatZodErrors(validation.error) },
         { status: 400 }
       );
     }
 
     const data = validation.data;
 
-    // Check duplicate section name in the same program and semester
+    // Verify curriculum exists and fetch program for semesterNumber validation
+    const curriculum = await prisma.curriculum.findUnique({
+      where: { curriculumId: data.curriculumId },
+      include: { program: { select: { totalSemesters: true } } },
+    });
+    if (!curriculum) {
+      return NextResponse.json(
+        { success: false, message: 'Curriculum not found' },
+        { status: 404 }
+      );
+    }
+
+    // semesterNumber must not exceed the program's total semesters —
+    // same business rule as CurriculumCourse.
+    if (data.semesterNumber > curriculum.program.totalSemesters) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Semester number ${data.semesterNumber} exceeds this program's total semesters (${curriculum.program.totalSemesters})`,
+        },
+        { status: 400 }
+      );
+    }
+
+    // Composite uniqueness: [curriculumId, semesterNumber, sectionLabel]
     const existing = await prisma.section.findFirst({
       where: {
-        sectionName: data.sectionName,
-        program: data.program,
-        semester: data.semester
-      }
+        curriculumId:  data.curriculumId,
+        semesterNumber: data.semesterNumber,
+        sectionLabel:  data.sectionLabel,
+      },
     });
-
     if (existing) {
       return NextResponse.json(
-        { success: false, message: 'Section already exists for this program and semester' },
+        {
+          success: false,
+          message: `Section "${data.sectionLabel}" already exists for semester ${data.semesterNumber} in this curriculum`,
+        },
         { status: 409 }
       );
     }
 
-    const section = await prisma.section.create({
-      data: {
-        sectionName: data.sectionName,
-        program: data.program,
-        semester: data.semester,
-        strength: data.strength,
-        shift: data.shift,
-      }
-    });
+    try {
+      const section = await prisma.section.create({
+        data: {
+          curriculumId:   data.curriculumId,
+          semesterNumber: data.semesterNumber,
+          sectionLabel:   data.sectionLabel,
+          enrollmentCount: data.enrollmentCount,
+          shift:           data.shift,
+        },
+        include: {
+          curriculum: {
+            select: {
+              curriculumId: true,
+              versionLabel: true,
+              program: { select: { programId: true, name: true, code: true } },
+            },
+          },
+        },
+      });
 
-    return NextResponse.json({
-      success: true,
-      message: 'Section created successfully',
-      data: section
-    }, { status: 201 });
+      return NextResponse.json(
+        { success: true, message: 'Section created successfully', data: section },
+        { status: 201 }
+      );
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Section "${data.sectionLabel}" already exists for semester ${data.semesterNumber} in this curriculum`,
+          },
+          { status: 409 }
+        );
+      }
+      throw e;
+    }
   } catch (error) {
     console.error('Create section error:', error);
     return NextResponse.json(
@@ -144,33 +180,23 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// PUT /api/sections - Update section
+// PUT /api/sections?id=
 export async function PUT(request: NextRequest) {
   try {
-    const userRole = request.headers.get('x-user-role');
-    
-    if (userRole !== 'ADMIN') {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
-    
-    if (!id || isNaN(parseInt(id))) {
+
+    if (!id || isNaN(parseInt(id, 10)) || parseInt(id, 10) <= 0) {
       return NextResponse.json(
         { success: false, message: 'Valid Section ID required' },
         { status: 400 }
       );
     }
 
-    const existingSection = await prisma.section.findUnique({
-      where: { id: parseInt(id) }
-    });
+    const sectionId = parseInt(id, 10);
 
-    if (!existingSection) {
+    const existing = await prisma.section.findUnique({ where: { sectionId } });
+    if (!existing) {
       return NextResponse.json(
         { success: false, message: 'Section not found' },
         { status: 404 }
@@ -178,60 +204,125 @@ export async function PUT(request: NextRequest) {
     }
 
     const body = await request.json();
-
-    const validation = sectionSchema.partial().safeParse(body);
+    const validation = sectionUpdateSchema.safeParse(body);
     if (!validation.success) {
       return NextResponse.json(
-        { 
-          success: false, 
-          message: 'Validation failed',
-          errors: formatZodErrors(validation.error)
-        },
+        { success: false, message: 'Validation failed', errors: formatZodErrors(validation.error) },
         { status: 400 }
       );
     }
 
     const data = validation.data;
 
-    if (data.sectionName !== undefined || data.program !== undefined || data.semester !== undefined) {
-      const targetName = data.sectionName ?? existingSection.sectionName;
-      const targetProgram = data.program ?? existingSection.program;
-      const targetSemester = data.semester ?? existingSection.semester;
+    // Resolve effective values after patch for cross-field checks
+    const targetCurriculumId  = data.curriculumId  ?? existing.curriculumId;
+    const targetSemesterNumber = data.semesterNumber ?? existing.semesterNumber;
+    const targetSectionLabel  = data.sectionLabel  ?? existing.sectionLabel;
 
+    // If curriculumId is changing, verify the new curriculum exists and
+    // re-validate semesterNumber against the new program's totalSemesters
+    if (data.curriculumId !== undefined && data.curriculumId !== existing.curriculumId) {
+      const curriculum = await prisma.curriculum.findUnique({
+        where: { curriculumId: data.curriculumId },
+        include: { program: { select: { totalSemesters: true } } },
+      });
+      if (!curriculum) {
+        return NextResponse.json(
+          { success: false, message: 'Curriculum not found' },
+          { status: 404 }
+        );
+      }
+      if (targetSemesterNumber > curriculum.program.totalSemesters) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Semester number ${targetSemesterNumber} exceeds this program's total semesters (${curriculum.program.totalSemesters})`,
+          },
+          { status: 400 }
+        );
+      }
+    } else if (data.semesterNumber !== undefined) {
+      // semesterNumber changing but curriculum is the same — validate against
+      // the existing curriculum's program
+      const curriculum = await prisma.curriculum.findUnique({
+        where: { curriculumId: existing.curriculumId },
+        include: { program: { select: { totalSemesters: true } } },
+      });
+      if (curriculum && targetSemesterNumber > curriculum.program.totalSemesters) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Semester number ${targetSemesterNumber} exceeds this program's total semesters (${curriculum.program.totalSemesters})`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    // Composite uniqueness check if any of the three PK-equivalent fields changed
+    if (
+      data.curriculumId  !== undefined ||
+      data.semesterNumber !== undefined ||
+      data.sectionLabel  !== undefined
+    ) {
       const duplicate = await prisma.section.findFirst({
         where: {
-          sectionName: targetName,
-          program: targetProgram,
-          semester: targetSemester,
-          NOT: { id: parseInt(id) }
-        }
+          curriculumId:   targetCurriculumId,
+          semesterNumber: targetSemesterNumber,
+          sectionLabel:   targetSectionLabel,
+          NOT: { sectionId },
+        },
       });
-
       if (duplicate) {
         return NextResponse.json(
-          { success: false, message: 'Another section with this name already exists in target program/semester' },
+          {
+            success: false,
+            message: `Section "${targetSectionLabel}" already exists for semester ${targetSemesterNumber} in the target curriculum`,
+          },
           { status: 409 }
         );
       }
     }
 
-    const section = await prisma.section.update({
-      where: { id: parseInt(id) },
-      data: {
-        ...(data.sectionName && { sectionName: data.sectionName }),
-        ...(data.program && { program: data.program }),
-        ...(data.semester && { semester: data.semester }),
-        ...(data.strength && { strength: data.strength }),
-        ...(data.shift && { shift: data.shift }),
-        ...(body.isActive !== undefined && { isActive: body.isActive }),
-      }
-    });
+    try {
+      const section = await prisma.section.update({
+        where: { sectionId },
+        data: {
+          ...(data.curriculumId   !== undefined && { curriculumId:   data.curriculumId }),
+          ...(data.semesterNumber !== undefined && { semesterNumber: data.semesterNumber }),
+          ...(data.sectionLabel   !== undefined && { sectionLabel:   data.sectionLabel }),
+          ...(data.enrollmentCount !== undefined && { enrollmentCount: data.enrollmentCount }),
+          ...(data.shift          !== undefined && { shift:          data.shift }),
+          ...(data.isActive       !== undefined && { isActive:       data.isActive }),
+        },
+        include: {
+          curriculum: {
+            select: {
+              curriculumId: true,
+              versionLabel: true,
+              program: { select: { programId: true, name: true, code: true } },
+            },
+          },
+        },
+      });
 
-    return NextResponse.json({
-      success: true,
-      message: 'Section updated successfully',
-      data: section
-    });
+      return NextResponse.json({
+        success: true,
+        message: 'Section updated successfully',
+        data:    section,
+      });
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Section "${targetSectionLabel}" already exists for semester ${targetSemesterNumber} in the target curriculum`,
+          },
+          { status: 409 }
+        );
+      }
+      throw e;
+    }
   } catch (error) {
     console.error('Update section error:', error);
     return NextResponse.json(
@@ -241,62 +332,75 @@ export async function PUT(request: NextRequest) {
   }
 }
 
-// DELETE /api/sections - Soft delete
+// DELETE /api/sections?id= — hard delete with dependency guard
 export async function DELETE(request: NextRequest) {
   try {
-    const userRole = request.headers.get('x-user-role');
-    
-    if (userRole !== 'ADMIN') {
-      return NextResponse.json(
-        { success: false, message: 'Admin access required' },
-        { status: 403 }
-      );
-    }
-
-    const { searchParams } = new URL(searchParams); // Handled mapping query string securely
+    const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
-    
-    if (!id || isNaN(parseInt(id))) {
+
+    if (!id || isNaN(parseInt(id, 10)) || parseInt(id, 10) <= 0) {
       return NextResponse.json(
         { success: false, message: 'Valid Section ID required' },
         { status: 400 }
       );
     }
 
-    const existingSection = await prisma.section.findUnique({
-      where: { id: parseInt(id) }
+    const sectionId = parseInt(id, 10);
+
+    const existing = await prisma.section.findUnique({
+      where: { sectionId },
+      include: {
+        _count: {
+          select: {
+            timetableEntries:         true,
+            sectionCourseAssignments: true,
+          },
+        },
+      },
     });
 
-    if (!existingSection) {
+    if (!existing) {
       return NextResponse.json(
         { success: false, message: 'Section not found' },
         { status: 404 }
       );
     }
 
-    const activeTimetable = await prisma.timetable.findFirst({
-      where: {
-        sectionId: parseInt(id),
-        isActive: true
-      }
-    });
+    const c = existing._count;
+    const blockers: string[] = [];
+    if (c.timetableEntries         > 0) blockers.push(`${c.timetableEntries} timetable entry/entries`);
+    if (c.sectionCourseAssignments > 0) blockers.push(`${c.sectionCourseAssignments} section assignment(s)`);
 
-    if (activeTimetable) {
+    if (blockers.length > 0) {
       return NextResponse.json(
-        { success: false, message: 'Cannot deactivate section with active timetable schedules' },
+        {
+          success: false,
+          message: `Cannot delete section: it is still linked to ${blockers.join(', ')}.`,
+        },
         { status: 409 }
       );
     }
 
-    const section = await prisma.section.update({
-      where: { id: parseInt(id) },
-      data: { isActive: false }
-    });
+    try {
+      await prisma.section.delete({ where: { sectionId } });
+    } catch (e: any) {
+      // P2003: a timetable or section assignment was created in the race
+      // window between the _count check and this delete.
+      if (e?.code === 'P2003') {
+        return NextResponse.json(
+          {
+            success: false,
+            message: 'Cannot delete section: it was just assigned in a schedule. Please refresh and try again.',
+          },
+          { status: 409 }
+        );
+      }
+      throw e;
+    }
 
     return NextResponse.json({
       success: true,
-      message: 'Section deactivated successfully',
-      data: section
+      message: 'Section deleted successfully',
     });
   } catch (error) {
     console.error('Delete section error:', error);
