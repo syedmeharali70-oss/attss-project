@@ -1,0 +1,404 @@
+/**
+ * src/app/api/scheduling-sessions/clone/route.ts
+ *
+ * POST /api/scheduling-sessions/clone
+ *
+ * Copies SectionCourseAssignment rows and/or session-specific
+ * SoftConstraintConfig rows from a source session into a target session.
+ *
+ * ── Design intent ─────────────────────────────────────────────────────────────
+ * The clone operation allows an administrator to replicate a fully configured
+ * session into a fresh pending session — for example, to run the same
+ * assignment set under a different algorithm, or to carry last term's setup
+ * forward as a starting point for the new term.
+ *
+ * The target session MUST already exist before calling this endpoint.
+ * This endpoint never creates sessions; it only populates an existing one.
+ *
+ * ── Source session status rules ───────────────────────────────────────────────
+ * Allowed source statuses: pending, completed, failed, published.
+ * Blocked: running — the scheduler is actively reading and potentially
+ *   modifying the session's data. Reading SCAs mid-run risks capturing a
+ *   partially-modified set.
+ *
+ * ── Assignment filtering (active-entity rules) ────────────────────────────────
+ * Each source SectionCourseAssignment is evaluated against the current state
+ * of all referenced entities (section, course, faculty, room, curriculum).
+ * Entity data is batch-loaded in a single parallel query set — no N+1.
+ *
+ * SKIP the entire assignment if:
+ *   • Section is inactive or not found
+ *   • Course is inactive or not found
+ *   • Course is no longer in the section's curriculum (CurriculumCourse missing)
+ *
+ * CLEAR the hint to null (but carry the assignment) if:
+ *   • Faculty is set but is inactive, OR
+ *   • Faculty is set but has no FacultyCourseExpertise for this course
+ *   • Room is set but is inactive
+ *
+ * This maximises the number of usable assignments cloned while ensuring
+ * every row written to the target is immediately valid for the generator.
+ *
+ * ── Constraint config cloning ─────────────────────────────────────────────────
+ * Only rows with sessionId IS NOT NULL are cloned (session-specific overrides).
+ * Global templates (sessionId IS NULL) are excluded — they already apply
+ * to every session automatically via the scheduler loader's two-pass resolution.
+ * Cloning them would silently shadow the global with an identical session-specific
+ * copy, defeating the purpose of global templates.
+ *
+ * ── Authorization ─────────────────────────────────────────────────────────────
+ * ADMIN only. Covered by the existing '/api/scheduling-sessions': ['ADMIN']
+ * prefix entry in src/middleware.ts — no new entry required.
+ */
+
+import { NextRequest, NextResponse } from 'next/server';
+import { prisma }                    from '@/lib/prisma';
+import { cloneSessionSchema, formatZodErrors } from '@/lib/validation';
+
+// ── POST handler ──────────────────────────────────────────────────────────────
+
+export async function POST(request: NextRequest): Promise<NextResponse> {
+  try {
+    // ── 1. Parse and validate request body ────────────────────────────────
+    let rawBody: unknown;
+    try {
+      rawBody = await request.json();
+    } catch {
+      return NextResponse.json(
+        { success: false, message: 'Request body must be valid JSON' },
+        { status: 400 },
+      );
+    }
+
+    const parsed = cloneSessionSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { success: false, message: 'Validation failed', errors: formatZodErrors(parsed.error) },
+        { status: 400 },
+      );
+    }
+
+    const { sourceSessionId, targetSessionId, cloneAssignments, cloneConstraintConfigs } =
+      parsed.data;
+
+    // ── 2. Load both sessions in parallel ─────────────────────────────────
+    const [sourceSession, targetSession] = await Promise.all([
+      prisma.schedulingSession.findUnique({
+        where:  { sessionId: sourceSessionId },
+        select: { sessionId: true, status: true },
+      }),
+      prisma.schedulingSession.findUnique({
+        where:  { sessionId: targetSessionId },
+        select: { sessionId: true, status: true },
+      }),
+    ]);
+
+    // ── 3. Source session must exist ──────────────────────────────────────
+    if (!sourceSession) {
+      return NextResponse.json(
+        { success: false, message: `Source session #${sourceSessionId} not found` },
+        { status: 404 },
+      );
+    }
+
+    // ── 4. Source session must not be running ─────────────────────────────
+    // The scheduler actively reads and modifies SCAs during a run.
+    // Reading from a running session risks capturing a mid-flight partial state.
+    if (sourceSession.status === 'running') {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Source session #${sourceSessionId} is currently running. ` +
+                   'Wait for it to complete before cloning.',
+        },
+        { status: 409 },
+      );
+    }
+
+    // ── 5. Target session must exist ──────────────────────────────────────
+    if (!targetSession) {
+      return NextResponse.json(
+        { success: false, message: `Target session #${targetSessionId} not found` },
+        { status: 404 },
+      );
+    }
+
+    // ── 6. Target session must be pending ─────────────────────────────────
+    if (targetSession.status !== 'pending') {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Target session #${targetSessionId} cannot receive cloned data. ` +
+                   `Current status is '${targetSession.status}'; only 'pending' sessions can be cloned into.`,
+        },
+        { status: 409 },
+      );
+    }
+
+    // ── 7. Guard against double-clone (target must be empty) ──────────────
+    // Only checked when assignments are being cloned — config-only clones
+    // on a session that already has assignments are intentional.
+    if (cloneAssignments) {
+      const existingCount = await prisma.sectionCourseAssignment.count({
+        where: { sessionId: targetSessionId },
+      });
+      if (existingCount > 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Target session #${targetSessionId} already has ${existingCount} ` +
+                     'assignment(s). Clear them before cloning to prevent duplicates.',
+          },
+          { status: 409 },
+        );
+      }
+    }
+
+    // ── 8. Execute clone in a single transaction ──────────────────────────
+    const result = await prisma.$transaction(async (tx) => {
+      let assignmentsCloned       = 0;
+      let assignmentsSkipped      = 0;
+      let constraintConfigsCloned = 0;
+
+      // ── Assignment cloning ─────────────────────────────────────────────
+      if (cloneAssignments) {
+        // Step 1: Load all source assignments.
+        const sourceAssignments = await tx.sectionCourseAssignment.findMany({
+          where:  { sessionId: sourceSessionId },
+          select: {
+            sectionId:             true,
+            courseId:              true,
+            facultyId:             true,
+            roomId:                true,
+            isElective:            true,
+            isRepeat:              true,
+            respectsFacultyPolicy: true,
+            overrideNotes:         true,
+          },
+        });
+
+        if (sourceAssignments.length > 0) {
+          // Step 2: Collect unique IDs for batch loading.
+          const sectionIds  = [...new Set(sourceAssignments.map((a) => a.sectionId))];
+          const courseIds   = [...new Set(sourceAssignments.map((a) => a.courseId))];
+          const facultyIds  = [
+            ...new Set(
+              sourceAssignments
+                .map((a) => a.facultyId)
+                .filter((id): id is number => id !== null),
+            ),
+          ];
+          const roomIds = [
+            ...new Set(
+              sourceAssignments
+                .map((a) => a.roomId)
+                .filter((id): id is number => id !== null),
+            ),
+          ];
+
+          // Step 3A: Batch-load entity data that depends only on the collected IDs.
+          // Four queries in parallel — no N+1.
+          const [sections, courses, faculties, rooms] = await Promise.all([
+            tx.section.findMany({
+              where:  { sectionId: { in: sectionIds } },
+              select: { sectionId: true, curriculumId: true, isActive: true },
+            }),
+            tx.course.findMany({
+              where:  { courseId: { in: courseIds } },
+              select: { courseId: true, isActive: true },
+            }),
+            facultyIds.length > 0
+              ? tx.faculty.findMany({
+                  where:  { facultyId: { in: facultyIds } },
+                  select: { facultyId: true, isActive: true },
+                })
+              : Promise.resolve([]),
+            roomIds.length > 0
+              ? tx.room.findMany({
+                  where:  { roomId: { in: roomIds } },
+                  select: { roomId: true, isActive: true },
+                })
+              : Promise.resolve([]),
+          ]);
+
+          // Step 3B: Now that sections are resolved, derive their curriculumIds.
+          // CurriculumCourse and FacultyCourseExpertise depend on section data
+          // so they must be fetched after Step 3A completes.
+          const activeCurriculumIds = [...new Set(
+            sections.filter((s) => s.isActive).map((s) => s.curriculumId),
+          )];
+
+          const [curriculumCourses, expertise] = await Promise.all([
+            // CurriculumCourse: only pairs reachable from active sections.
+            activeCurriculumIds.length > 0
+              ? tx.curriculumCourse.findMany({
+                  where: {
+                    curriculumId: { in: activeCurriculumIds },
+                    courseId:     { in: courseIds },
+                  },
+                  select: { curriculumId: true, courseId: true },
+                })
+              : Promise.resolve([]),
+            // FacultyCourseExpertise: only relevant pairs.
+            facultyIds.length > 0
+              ? tx.facultyCourseExpertise.findMany({
+                  where: {
+                    facultyId: { in: facultyIds },
+                    courseId:  { in: courseIds },
+                  },
+                  select: { facultyId: true, courseId: true },
+                })
+              : Promise.resolve([]),
+          ]);
+
+          // Step 4: Build O(1) lookup structures.
+          const sectionMap = new Map(sections.map((s) => [s.sectionId, s]));
+          const courseMap  = new Map(courses.map((c) => [c.courseId, c]));
+          const facultyMap = new Map(faculties.map((f) => [f.facultyId, f]));
+          const roomMap    = new Map(rooms.map((r) => [r.roomId, r]));
+
+          // Set key: "curriculumId:courseId" — O(1) membership test.
+          const curriculumCourseSet = new Set(
+            curriculumCourses.map((cc) => `${cc.curriculumId}:${cc.courseId}`),
+          );
+          // Set key: "facultyId:courseId" — O(1) expertise test.
+          const expertiseSet = new Set(
+            expertise.map((e) => `${e.facultyId}:${e.courseId}`),
+          );
+
+          // Step 5: Apply active-entity filtering rules to each assignment.
+          const validAssignments: Array<{
+            sessionId:             number;
+            sectionId:             number;
+            courseId:              number;
+            facultyId:             number | null;
+            roomId:                number | null;
+            isElective:            boolean;
+            isRepeat:              boolean;
+            respectsFacultyPolicy: boolean;
+            overrideNotes:         string | null;
+          }> = [];
+
+          for (const a of sourceAssignments) {
+            const section = sectionMap.get(a.sectionId);
+            const course  = courseMap.get(a.courseId);
+
+            // ── SKIP: section inactive or missing ─────────────────────────
+            if (!section || !section.isActive) {
+              assignmentsSkipped++;
+              continue;
+            }
+
+            // ── SKIP: course inactive or missing ──────────────────────────
+            if (!course || !course.isActive) {
+              assignmentsSkipped++;
+              continue;
+            }
+
+            // ── SKIP: course not in section's curriculum ───────────────────
+            if (!curriculumCourseSet.has(`${section.curriculumId}:${a.courseId}`)) {
+              assignmentsSkipped++;
+              continue;
+            }
+
+            // ── CLEAR faculty hint if inactive or lacks expertise ──────────
+            let resolvedFacultyId: number | null = a.facultyId;
+            if (a.facultyId !== null) {
+              const faculty = facultyMap.get(a.facultyId);
+              const hasExpertise = expertiseSet.has(`${a.facultyId}:${a.courseId}`);
+              if (!faculty || !faculty.isActive || !hasExpertise) {
+                resolvedFacultyId = null;  // clear hint — do not skip the row
+              }
+            }
+
+            // ── CLEAR room hint if inactive ───────────────────────────────
+            let resolvedRoomId: number | null = a.roomId;
+            if (a.roomId !== null) {
+              const room = roomMap.get(a.roomId);
+              if (!room || !room.isActive) {
+                resolvedRoomId = null;     // clear hint — do not skip the row
+              }
+            }
+
+            validAssignments.push({
+              sessionId:             targetSessionId,
+              sectionId:             a.sectionId,
+              courseId:              a.courseId,
+              facultyId:             resolvedFacultyId,
+              roomId:                resolvedRoomId,
+              isElective:            a.isElective,
+              isRepeat:              a.isRepeat,
+              respectsFacultyPolicy: a.respectsFacultyPolicy,
+              overrideNotes:         a.overrideNotes,
+            });
+          }
+
+          // Step 6: Bulk-insert valid assignments.
+          // skipDuplicates is a safety net against any theoretical race on the
+          // @@unique([sessionId, sectionId, courseId]) constraint — the
+          // precondition check (target must be empty) makes duplicates impossible
+          // in normal flow.
+          if (validAssignments.length > 0) {
+            const inserted = await tx.sectionCourseAssignment.createMany({
+              data:           validAssignments,
+              skipDuplicates: true,
+            });
+            assignmentsCloned   = inserted.count;
+          }
+
+          assignmentsSkipped = sourceAssignments.length - validAssignments.length;
+        }
+      }
+
+      // ── Constraint config cloning ──────────────────────────────────────
+      if (cloneConstraintConfigs) {
+        // Only session-specific rows (sessionId IS NOT NULL).
+        // Global templates (sessionId IS NULL) already apply to the target
+        // session automatically — cloning them would shadow the global with
+        // a session-specific copy of identical value, defeating the template system.
+        const sourceConfigs = await tx.softConstraintConfig.findMany({
+          where:  { sessionId: sourceSessionId },
+          select: {
+            constraintName: true,
+            weight:         true,
+            description:    true,
+            isActive:       true,
+          },
+        });
+
+        if (sourceConfigs.length > 0) {
+          const inserted = await tx.softConstraintConfig.createMany({
+            data: sourceConfigs.map((c) => ({
+              sessionId:      targetSessionId,
+              constraintName: c.constraintName,
+              weight:         c.weight,
+              description:    c.description,
+              isActive:       c.isActive,
+            })),
+            skipDuplicates: true,  // @@unique([sessionId, constraintName])
+          });
+          constraintConfigsCloned = inserted.count;
+        }
+      }
+
+      return { assignmentsCloned, assignmentsSkipped, constraintConfigsCloned };
+    });
+
+    return NextResponse.json({
+      success: true,
+      data: {
+        targetSessionId,
+        assignmentsCloned:       result.assignmentsCloned,
+        assignmentsSkipped:      result.assignmentsSkipped,
+        constraintConfigsCloned: result.constraintConfigsCloned,
+      },
+    });
+
+  } catch (error) {
+    console.error('POST /api/scheduling-sessions/clone error:', error);
+    return NextResponse.json(
+      { success: false, message: 'Failed to clone session' },
+      { status: 500 },
+    );
+  }
+}

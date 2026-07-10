@@ -1021,6 +1021,101 @@ export const publishedTimetableSchema = z.object({
     .nullable(),
 });
 
+
+// ============================================================
+// PHASE 20 — Publish Workflow
+// ============================================================
+
+/**
+ * Request body schema for POST /api/scheduling-sessions/[id]/publish.
+ * sessionId comes from the URL param; termId is derived from the session row.
+ * Only the optional notes field is accepted from the client.
+ */
+export const publishBodySchema = z.object({
+  notes: z
+    .string()
+    .max(500, 'Notes must be at most 500 characters')
+    .optional()
+    .nullable(),
+});
+
+// ============================================================
+// PHASE 16B — Clone Session
+// ============================================================
+
+/**
+ * Request body schema for POST /api/scheduling-sessions/clone.
+ *
+ * Two refinements enforced at the schema layer:
+ *   1. sourceSessionId !== targetSessionId — cannot clone a session into itself.
+ *   2. At least one of cloneAssignments or cloneConstraintConfigs must be true —
+ *      a clone request that copies nothing is always a client mistake.
+ */
+export const cloneSessionSchema = z
+  .object({
+    sourceSessionId: z
+      .number({ required_error: 'sourceSessionId is required' })
+      .int('sourceSessionId must be an integer')
+      .positive('sourceSessionId must be a positive integer'),
+    targetSessionId: z
+      .number({ required_error: 'targetSessionId is required' })
+      .int('targetSessionId must be an integer')
+      .positive('targetSessionId must be a positive integer'),
+    cloneAssignments: z.boolean({
+      required_error: 'cloneAssignments is required',
+    }),
+    cloneConstraintConfigs: z.boolean({
+      required_error: 'cloneConstraintConfigs is required',
+    }),
+  })
+  .refine((d) => d.sourceSessionId !== d.targetSessionId, {
+    message: 'Source and target sessions must be different',
+    path:    ['targetSessionId'],
+  })
+  .refine((d) => d.cloneAssignments || d.cloneConstraintConfigs, {
+    message: 'At least one of cloneAssignments or cloneConstraintConfigs must be true',
+  });
+
+// ============================================================
+// PHASE 22 — Consumer Timetable Read Layer
+// ============================================================
+
+/**
+ * Validates the termId URL segment used by all four consumer timetable endpoints.
+ * Each route validates its own second URL param (facultyId, sectionId, etc.) inline,
+ * consistent with how other routes in this project handle URL param parsing.
+ */
+export const consumerTimetableParamSchema = z.object({
+  termId: z
+    .string({ required_error: 'termId is required' })
+    .pipe(
+      z.coerce
+        .number()
+        .int('termId must be an integer')
+        .positive('termId must be a positive integer'),
+    ),
+});
+
+// ============================================================
+// PHASE 18 — Timetable Result View
+// ============================================================
+
+/**
+ * Parses and validates the `sessionId` query parameter used by both
+ * GET /api/timetable-entries and GET /api/timetable-staging.
+ * sessionId must be a positive integer. Returns a typed { sessionId: number }.
+ */
+export const timetableSessionParamSchema = z.object({
+  sessionId: z
+    .string({ required_error: 'sessionId query parameter is required' })
+    .pipe(
+      z.coerce
+        .number()
+        .int('sessionId must be an integer')
+        .positive('sessionId must be a positive integer'),
+    ),
+});
+
 // ============================================================
 // UTILITY — Zod error formatter
 // Used in every API route to return structured error responses.

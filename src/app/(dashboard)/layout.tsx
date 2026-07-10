@@ -24,7 +24,8 @@ import {
   CalendarCheck,
   GitMerge,
   BrainCircuit,
-  SlidersHorizontal 
+  SlidersHorizontal,
+  TableProperties 
 } from "lucide-react";
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -54,6 +55,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     { name: "Scheduling Sessions", href: "/scheduling-sessions", icon: BrainCircuit, roles: ["ADMIN"] },
     { name: "Constraint Config", href: "/soft-constraint-configs", icon: SlidersHorizontal, roles: ["ADMIN"] },
     { name: "Course Assignments", href: "/section-course-assignments", icon: BookOpen, roles: ["ADMIN"] },
+    { name: "Timetable Results", href: "/timetable-result", icon: TableProperties, roles: ["ADMIN"] },
+    { name: "Published Timetables", href: "/published-timetables", icon: BookMarked, roles: ["ADMIN"] },
     { name: "Register User", href: "/register", icon: UserPlus, roles: ["ADMIN"] },
     { name: "My Schedule", href: "/faculty-schedule", icon: UserCheck, roles: ["FACULTY"] },
     { name: "Timetable", href: "/timetable", icon: Calendar, roles: ["ADMIN", "STUDENT"] },
@@ -73,7 +76,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     // 🚨 1. STRICT DIRECT URL HACKING GUARD (For Admin-Only Pages)
     // Agar koi bhi direct address bar mein yeh links daale aur woh ADMIN na ho, toh block karo
-    const adminOnlyPaths = ["/register", "/departments", "/programs", "/curricula", "/courses", "/curriculum-courses", "/faculty", "/faculty-course-expertise", "/buildings", "/rooms", "/sections", "/course-session-rules", "/academic-terms", "/time-slots", "/faculty-availability", "/course-prerequisites", "/scheduling-sessions", "/soft-constraint-configs", "/section-course-assignments"]; // 🛠️ UPDATED: Added /buildings path to security perimeter guard
+    const adminOnlyPaths = ["/register", "/departments", "/programs", "/curricula", "/courses", "/curriculum-courses", "/faculty", "/faculty-course-expertise", "/buildings", "/rooms", "/sections", "/course-session-rules", "/academic-terms", "/time-slots", "/faculty-availability", "/course-prerequisites", "/scheduling-sessions", "/soft-constraint-configs", "/section-course-assignments", "/timetable-result", "/published-timetables"]; // 🛠️ UPDATED: Added /buildings path to security perimeter guard
     if (adminOnlyPaths.includes(pathname)) {
       if (role !== "ADMIN") {
         console.warn(`🚨 Security Violation! ${role} blocked from Admin path: ${pathname}`);
