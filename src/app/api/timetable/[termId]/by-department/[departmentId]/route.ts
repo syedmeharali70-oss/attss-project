@@ -39,11 +39,12 @@ const DAY_ORDER: Record<string, number> = {
 
 export async function GET(
   _request: NextRequest,
-  { params }: { params: { termId: string; departmentId: string } },
+  { params }: { params: Promise<{ termId: string; departmentId: string }> },
 ): Promise<NextResponse> {
   try {
+    const { termId: rawTermId, departmentId: rawDepartmentId } = await params;
     // ── 1. Validate termId ─────────────────────────────────────────────────
-    const termParsed = consumerTimetableParamSchema.safeParse({ termId: params.termId });
+    const termParsed = consumerTimetableParamSchema.safeParse({ termId: rawTermId });
     if (!termParsed.success) {
       return NextResponse.json(
         { success: false, message: 'Validation failed', errors: formatZodErrors(termParsed.error) },
@@ -53,7 +54,7 @@ export async function GET(
     const termId = termParsed.data.termId;
 
     // ── 2. Validate departmentId ──────────────────────────────────────────
-    const departmentId = parseInt(params.departmentId, 10);
+    const departmentId = parseInt(rawDepartmentId, 10);
     if (isNaN(departmentId) || departmentId <= 0) {
       return NextResponse.json(
         { success: false, message: 'departmentId must be a positive integer' },

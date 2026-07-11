@@ -33,7 +33,8 @@
  *   /run API route, which patches session.status = 'failed'.
  */
 
-import { prisma } from '@/lib/prisma';
+import { prisma }              from '@/lib/prisma';
+import { type EntryType }      from '@prisma/client';
 import { SCHEDULER_CONFIG } from './config';
 import type {
   SchedulerInput,
@@ -158,7 +159,7 @@ async function writeStagingRows(
     facultyId:  number;
     roomId:     number;
     slotId:     number;
-    entryType:  string;
+    entryType:  EntryType;
     fitness:    number;
   };
 
@@ -250,7 +251,7 @@ async function writeTimetableEntries(
       facultyId:  gene.facultyId,
       roomId:     gene.roomId,
       slotId:     gene.slotId,
-      entryType:  unit.entryType as string,
+      entryType:  unit.entryType,
       isOverride: hardViolatingUnitIds.has(gene.unitId),
     };
 

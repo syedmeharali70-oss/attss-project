@@ -122,6 +122,11 @@ enum ViolationSeverity {
   soft
 }
 
+enum EditType {
+  manual_edit   // written by PATCH /api/timetable-entries/[entryId]
+  swap          // written by POST  /api/timetable-entries/swap
+}
+
 // ============================================================
 // 1. USER  ── MODIFIED (change 1) ───────────────────────────
 //  Added: name field
@@ -143,6 +148,7 @@ model User {
   faculty             Faculty?
   triggeredSessions   SchedulingSession[]  @relation("TriggeredBy")
   publishedTimetables PublishedTimetable[] @relation("PublishedBy")
+  manualEditHistory   ManualEditHistory[]  @relation("EditedBy")
 
   @@map("users")
 }
@@ -698,8 +704,9 @@ model TimetableEntry {
   facultyId  Int       @map("faculty_id")
   roomId     Int       @map("room_id")
   slotId     Int       @map("slot_id")
-  entryType  EntryType @default(theory) @map("entry_type")
-  isOverride Boolean   @default(false) @map("is_override")
+  entryType         EntryType @default(theory) @map("entry_type")
+  isOverride        Boolean   @default(false) @map("is_override")
+  isManuallyEdited  Boolean   @default(false) @map("is_manually_edited")
 
   session              SchedulingSession    @relation(fields: [sessionId], references: [sessionId])
   section              Section              @relation(fields: [sectionId], references: [sectionId])
@@ -708,6 +715,7 @@ model TimetableEntry {
   room                 Room                 @relation(fields: [roomId], references: [roomId])
   slot                 TimeSlot             @relation(fields: [slotId], references: [slotId])
   constraintViolations ConstraintViolation[]
+  manualEditHistory    ManualEditHistory[]
 
   @@unique([sessionId, facultyId, slotId], map: "uq_faculty_slot")
   @@unique([sessionId, roomId, slotId],    map: "uq_room_slot")
@@ -775,4 +783,46 @@ model ConstraintViolationArchive {
 
   @@index([sessionId], map: "ix_cva_session")
   @@map("constraint_violations_archive")
+}
+
+// ============================================================
+// 26. MANUAL_EDIT_HISTORY
+// ============================================================
+
+model ManualEditHistory {
+  editId            Int       @id @default(autoincrement()) @map("edit_id")
+  entryId           Int       @map("entry_id")
+  editedBy          Int       @map("edited_by")
+  editedAt          DateTime  @default(now())               @map("edited_at")
+  editType          EditType                                 @map("edit_type")
+
+  // Before-state: the field values that were overwritten by this edit.
+  // Null when the corresponding field was not changed.
+  previousFacultyId Int?      @map("previous_faculty_id")
+  previousRoomId    Int?      @map("previous_room_id")
+  previousSlotId    Int?      @map("previous_slot_id")
+
+  // After-state: the field values written by this edit.
+  // Null when the corresponding field was not changed.
+  // Stored alongside previous values so each row is a self-contained diff —
+  // no chained-row inference needed to reconstruct a historical snapshot.
+  newFacultyId      Int?      @map("new_faculty_id")
+  newRoomId         Int?      @map("new_room_id")
+  newSlotId         Int?      @map("new_slot_id")
+
+  // Optional administrative annotation explaining why the edit was made.
+  // Serves as the "why" component of the who/what/when/why audit record.
+  editReason        String?   @map("edit_reason")   @db.VarChar(500)
+
+  // Extensibility field for future phases (Phase 27 versioning, Phase 28 audit).
+  // May carry additional metadata beyond the three typed FK fields above.
+  changeSummary     Json?     @map("change_summary")
+
+  entry        TimetableEntry @relation(fields: [entryId],  references: [entryId])
+  editedByUser User           @relation("EditedBy", fields: [editedBy], references: [userId])
+
+  @@index([entryId],  map: "ix_meh_entry")
+  @@index([editedBy], map: "ix_meh_editor")
+  @@index([editType], map: "ix_meh_type")
+  @@map("manual_edit_history")
 }

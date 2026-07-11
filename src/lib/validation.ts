@@ -1054,19 +1054,15 @@ export const publishBodySchema = z.object({
 export const cloneSessionSchema = z
   .object({
     sourceSessionId: z
-      .number({ required_error: 'sourceSessionId is required' })
+      .number({ error: 'sourceSessionId is required' })
       .int('sourceSessionId must be an integer')
       .positive('sourceSessionId must be a positive integer'),
     targetSessionId: z
-      .number({ required_error: 'targetSessionId is required' })
+      .number({ error: 'targetSessionId is required' })
       .int('targetSessionId must be an integer')
       .positive('targetSessionId must be a positive integer'),
-    cloneAssignments: z.boolean({
-      required_error: 'cloneAssignments is required',
-    }),
-    cloneConstraintConfigs: z.boolean({
-      required_error: 'cloneConstraintConfigs is required',
-    }),
+    cloneAssignments: z.boolean(),
+    cloneConstraintConfigs: z.boolean(),
   })
   .refine((d) => d.sourceSessionId !== d.targetSessionId, {
     message: 'Source and target sessions must be different',
@@ -1086,14 +1082,10 @@ export const cloneSessionSchema = z
  * consistent with how other routes in this project handle URL param parsing.
  */
 export const consumerTimetableParamSchema = z.object({
-  termId: z
-    .string({ required_error: 'termId is required' })
-    .pipe(
-      z.coerce
-        .number()
-        .int('termId must be an integer')
-        .positive('termId must be a positive integer'),
-    ),
+  termId: z.coerce
+    .number()
+    .int('termId must be an integer')
+    .positive('termId must be a positive integer'),
 });
 
 // ============================================================
@@ -1106,15 +1098,59 @@ export const consumerTimetableParamSchema = z.object({
  * sessionId must be a positive integer. Returns a typed { sessionId: number }.
  */
 export const timetableSessionParamSchema = z.object({
-  sessionId: z
-    .string({ required_error: 'sessionId query parameter is required' })
-    .pipe(
-      z.coerce
-        .number()
-        .int('sessionId must be an integer')
-        .positive('sessionId must be a positive integer'),
-    ),
+  sessionId: z.coerce
+    .number()
+    .int('sessionId must be an integer')
+    .positive('sessionId must be a positive integer'),
 });
+
+// ============================================================
+// PHASE 25 — Manual Timetable Editing
+// ============================================================
+
+/**
+ * Request body schema for PATCH /api/timetable-entries/[entryId].
+ *
+ * At least one of facultyId, roomId, or slotId must be present — a request
+ * that changes nothing is always a client mistake and is rejected with 400.
+ *
+ * editReason is optional free-text (≤ 500 chars) for administrative context.
+ * It is stored in ManualEditHistory.editReason and becomes the "why" component
+ * of the who/what/when/why audit record when Phase 28 lands.
+ */
+export const editTimetableEntrySchema = z
+  .object({
+    facultyId:  z.number().int('facultyId must be an integer').positive('facultyId must be positive').optional(),
+    roomId:     z.number().int('roomId must be an integer').positive('roomId must be positive').optional(),
+    slotId:     z.number().int('slotId must be an integer').positive('slotId must be positive').optional(),
+    editReason: z.string().max(500, 'editReason must be at most 500 characters').optional().nullable(),
+  })
+  .refine(
+    (d) => d.facultyId !== undefined || d.roomId !== undefined || d.slotId !== undefined,
+    { message: 'At least one of facultyId, roomId, or slotId must be provided' },
+  );
+
+/**
+ * Request body schema for POST /api/timetable-entries/swap.
+ *
+ * Atomically exchanges one field (faculty, room, or slot) between two entries.
+ * Both entries must belong to the same session; they must be different entries.
+ *
+ * editReason follows the same semantics as in editTimetableEntrySchema.
+ */
+export const swapTimetableEntriesSchema = z
+  .object({
+    entryIdA:   z.number({ error: 'entryIdA is required' }).int('entryIdA must be an integer').positive('entryIdA must be positive'),
+    entryIdB:   z.number({ error: 'entryIdB is required' }).int('entryIdB must be an integer').positive('entryIdB must be positive'),
+    swapField:  z.enum(['faculty', 'room', 'slot'], {
+      error: "swapField must be 'faculty', 'room', or 'slot'",
+    }),
+    editReason: z.string().max(500, 'editReason must be at most 500 characters').optional().nullable(),
+  })
+  .refine(
+    (d) => d.entryIdA !== d.entryIdB,
+    { message: 'entryIdA and entryIdB must be different', path: ['entryIdB'] },
+  );
 
 // ============================================================
 // UTILITY — Zod error formatter

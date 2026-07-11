@@ -60,11 +60,12 @@ function isPrismaKnownError(err: unknown): err is { code: string; meta?: unknown
 
 export async function POST(
   request: NextRequest,
-  { params }: { params: { id: string } },
+  { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
   try {
+    const { id } = await params;
     // ── 1. Parse sessionId ─────────────────────────────────────────────────
-    const raw = parseInt(params.id, 10);
+    const raw = parseInt(id, 10);
     if (isNaN(raw) || raw <= 0) {
       return NextResponse.json(
         { success: false, message: 'Valid session ID required' },

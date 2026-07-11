@@ -326,7 +326,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
   const effectiveWorkload = new Map<number, EffectiveWorkload>();
   for (const f of rawFaculty) {
     const policy         = policyByFacultyId.get(f.facultyId);
-    const maxWeeklyHours = (policy?.maxWeeklyHours ?? null) ?? f.maxWeeklyHours;
+    const maxWeeklyHours = policy?.maxWeeklyHours ?? f.maxWeeklyHours;
     const contractExpired =
       policy?.contractEnd != null && policy.contractEnd < academicTerm.startDate;
 

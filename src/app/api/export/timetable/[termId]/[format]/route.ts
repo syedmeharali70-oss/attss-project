@@ -35,11 +35,12 @@ type ExportFormat = typeof VALID_FORMATS[number];
 
 export async function GET(
   request: NextRequest,
-  { params }: { params: { termId: string; format: string } },
+  { params }: { params: Promise<{ termId: string; format: string }> },
 ): Promise<NextResponse> {
   try {
+    const { termId: rawTermId, format: rawFormat } = await params;
     // ── 1. Validate termId ─────────────────────────────────────────────────
-    const termParsed = consumerTimetableParamSchema.safeParse({ termId: params.termId });
+    const termParsed = consumerTimetableParamSchema.safeParse({ termId: rawTermId });
     if (!termParsed.success) {
       return NextResponse.json(
         { success: false, message: 'Validation failed', errors: formatZodErrors(termParsed.error) },
@@ -49,12 +50,11 @@ export async function GET(
     const termId = termParsed.data.termId;
 
     // ── 2. Validate format ─────────────────────────────────────────────────
-    const rawFormat = params.format;
     if (!(VALID_FORMATS as readonly string[]).includes(rawFormat)) {
       return NextResponse.json(
         {
           success: false,
-          message: `Unsupported format '${params.format}'. Valid formats: ${VALID_FORMATS.join(', ')}.`,
+          message: `Unsupported format '${rawFormat}'. Valid formats: ${VALID_FORMATS.join(', ')}.`,
         },
         { status: 400 },
       );
@@ -284,7 +284,7 @@ export async function GET(
       }
 
       const buffer = await buildExcel(sheets);
-      return new NextResponse(buffer, {
+      return new NextResponse(new Uint8Array(buffer), {
         status:  200,
         headers: {
           'Content-Type':        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -301,7 +301,7 @@ export async function GET(
       : 'Full Timetable';
     const buffer   = await buildPdf(entries, title, subtitle);
 
-    return new NextResponse(buffer, {
+    return new NextResponse(new Uint8Array(buffer), {
       status:  200,
       headers: {
         'Content-Type':        'application/pdf',

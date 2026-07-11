@@ -62,7 +62,7 @@ export default function TimetableResultListPage() {
   const [loading,     setLoading]     = useState(true);
   const [fetchError,  setFetchError]  = useState<string | null>(null);
 
-  const getAuthHeaders = () => {
+  const getAuthHeaders = (): Record<string, string> => {
     if (typeof window === "undefined") return {};
     const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
     const token = match ? match[2] : "";

@@ -31,9 +31,12 @@ import TimetableFilters, {
   type FilterState,
   type TimetableEntry,
 } from "@/components/timetable-result/TimetableFilters";
-import TimetableGrid      from "@/components/timetable-result/TimetableGrid";
-import ConvergenceChart       from "@/components/timetable-result/ConvergenceChart";
-import PublishConfirmDialog   from "@/components/timetable-result/PublishConfirmDialog";
+import TimetableGrid        from "@/components/timetable-result/TimetableGrid";
+import ConvergenceChart     from "@/components/timetable-result/ConvergenceChart";
+import PublishConfirmDialog from "@/components/timetable-result/PublishConfirmDialog";
+import EditEntryModal,      { type FacultyOption, type RoomOption, type SlotOption }
+                           from "@/components/timetable-result/EditEntryModal";
+import SwapEntriesModal    from "@/components/timetable-result/SwapEntriesModal";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -113,6 +116,15 @@ export default function TimetableResultPage() {
   const [publishDialogOpen,  setPublishDialogOpen]  = useState(false);
   const [publishSuccess,     setPublishSuccess]     = useState<string | null>(null);
 
+  // ── Manual edit / swap state ────────────────────────────────────────────────
+  const [editTarget,         setEditTarget]         = useState<TimetableEntry | null>(null);
+  const [swapEntryA,         setSwapEntryA]         = useState<TimetableEntry | null>(null);
+  const [swapEntryB,         setSwapEntryB]         = useState<TimetableEntry | null>(null);
+  // Faculty/room/slot option lists — loaded lazily on first edit open
+  const [faculties,          setFaculties]          = useState<FacultyOption[]>([]);
+  const [rooms,              setRooms]              = useState<RoomOption[]>([]);
+  const [slots,              setSlots]              = useState<SlotOption[]>([]);
+
   // ── Filter state — initialized from URL params, kept in sync ───────────────
   // Initialised from current URL params. A separate useEffect keeps the React
   // state in sync whenever searchParams changes (browser Back/Forward navigation,
@@ -127,7 +139,7 @@ export default function TimetableResultPage() {
     setFilter(filterFromParams(searchParams));
   }, [searchParams]);
 
-  const getAuthHeaders = useCallback(() => {
+  const getAuthHeaders = useCallback((): Record<string, string> => {
     if (typeof window === "undefined") return {};
     const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
     const token = match ? match[2] : "";
@@ -206,6 +218,66 @@ export default function TimetableResultPage() {
   }, [router, pathname]);
 
   // ── Computed values ───────────────────────────────────────────────────────
+  // ── Edit/swap handlers ─────────────────────────────────────────────────────
+
+  // Load reference data (faculty, room, slot lists) once on first modal open.
+  // These lists are small and stable within a session — no need to refetch.
+  const ensureOptions = useCallback(async () => {
+    if (
+      faculties.length > 0 &&
+      rooms.length    > 0 &&
+      slots.length    > 0
+    ) return;
+    try {
+      const [fRes, rRes, sRes] = await Promise.all([
+        fetch("/api/faculty",   { headers: getAuthHeaders() }),
+        fetch("/api/rooms",    { headers: getAuthHeaders() }),
+        fetch("/api/time-slots", { headers: getAuthHeaders() }),
+      ]);
+      const [fData, rData, sData] = await Promise.all([fRes.json(), rRes.json(), sRes.json()]);
+      if (fData.success) setFaculties(fData.data.map((f: { facultyId: number; fullName: string; employeeCode: string }) => ({ facultyId: f.facultyId, fullName: f.fullName, employeeCode: f.employeeCode })));
+      if (rData.success) setRooms(rData.data.map((r: { roomId: number; roomNumber: string; building: { code: string } }) => ({ roomId: r.roomId, roomNumber: r.roomNumber, buildingCode: r.building.code })));
+      if (sData.success) setSlots(sData.data.map((s: { slotId: number; dayOfWeek: string; startTime: string; endTime: string }) => ({ slotId: s.slotId, dayOfWeek: s.dayOfWeek, startTime: s.startTime, endTime: s.endTime })));
+    } catch { /* non-fatal — user sees empty dropdowns */ }
+  }, [faculties.length, rooms.length, slots.length, getAuthHeaders]);
+
+  const handleEditEntry = useCallback(async (entry: TimetableEntry) => {
+    await ensureOptions();
+    setEditTarget(entry);
+  }, [ensureOptions]);
+
+  const handleEditSuccess = useCallback((updated: TimetableEntry) => {
+    setEntries((prev) => prev.map((e) => e.entryId === updated.entryId ? updated : e));
+    setEditTarget(null);
+  }, []);
+
+  const handleSwapRequest = useCallback((entry: TimetableEntry) => {
+    if (!swapEntryA) {
+      setSwapEntryA(entry);
+    } else if (entry.entryId === swapEntryA.entryId) {
+      // Clicking the same entry cancels the swap
+      setSwapEntryA(null);
+    } else {
+      setSwapEntryB(entry);
+    }
+  }, [swapEntryA]);
+
+  const handleSwapSuccess = useCallback((updatedA: TimetableEntry, updatedB: TimetableEntry) => {
+    setEntries((prev) => prev.map((e) =>
+      e.entryId === updatedA.entryId ? updatedA :
+      e.entryId === updatedB.entryId ? updatedB : e
+    ));
+    setSwapEntryA(null);
+    setSwapEntryB(null);
+  }, []);
+
+  // Cancel swap on Escape key
+  React.useEffect(() => {
+    const handler = (e: KeyboardEvent) => { if (e.key === "Escape") { setSwapEntryA(null); setSwapEntryB(null); } };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
   const filteredEntries = useMemo(
     () => applyFilters(entries, filter),
     [entries, filter],
@@ -218,6 +290,7 @@ export default function TimetableResultPage() {
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
+    <>
     <div className="space-y-6 text-gray-700">
 
       {/* Back navigation */}
@@ -278,7 +351,13 @@ export default function TimetableResultPage() {
 
           {/* Timetable grid */}
           {entries.length > 0 ? (
-            <TimetableGrid entries={filteredEntries} />
+            <TimetableGrid
+              entries={filteredEntries}
+              sessionStatus={session?.status}
+              onEditEntry={handleEditEntry}
+              onSwapRequest={handleSwapRequest}
+              swapPending={swapEntryA}
+            />
           ) : (
             /* Empty state — contextual message per session status */
             <div className="bg-white rounded-2xl border border-gray-100 shadow-[0_4px_24px_rgba(0,0,0,0.01)]">
@@ -334,5 +413,30 @@ export default function TimetableResultPage() {
         />
       )}
     </div>
+
+      {/* Edit entry modal */}
+      {editTarget && (
+        <EditEntryModal
+          entry={editTarget}
+          faculties={faculties}
+          rooms={rooms}
+          slots={slots}
+          onClose={() => setEditTarget(null)}
+          onSuccess={handleEditSuccess}
+          getAuthHeaders={getAuthHeaders}
+        />
+      )}
+
+      {/* Swap entries modal — only opens when both A and B are selected */}
+      {swapEntryA && swapEntryB && (
+        <SwapEntriesModal
+          entryA={swapEntryA}
+          entryB={swapEntryB}
+          onClose={() => { setSwapEntryA(null); setSwapEntryB(null); }}
+          onSuccess={handleSwapSuccess}
+          getAuthHeaders={getAuthHeaders}
+        />
+      )}
+    </>
   );
 }

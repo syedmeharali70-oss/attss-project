@@ -55,6 +55,7 @@ export interface TimetableEntry {
   durationMins:        number;
   entryType:           string;
   isOverride:          boolean;
+  isManuallyEdited:    boolean;
   sessionId:           number;
   slotId:              number;
   roomType:            string;

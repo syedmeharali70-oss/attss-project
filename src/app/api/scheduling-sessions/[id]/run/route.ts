@@ -40,10 +40,11 @@ import { SchedulerInputError }       from '@/lib/scheduler/types';
 
 export async function POST(
   _request: NextRequest,
-  { params }: { params: { id: string } },
+  { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
+  const { id } = await params;
   // ── Parse session ID ───────────────────────────────────────────────────────
-  const raw = parseInt(params.id, 10);
+  const raw = parseInt(id, 10);
   if (isNaN(raw) || raw <= 0) {
     return NextResponse.json(
       { success: false, message: 'Valid session ID required' },

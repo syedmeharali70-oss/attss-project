@@ -39,7 +39,7 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from "recharts";
-import type { TooltipProps } from "recharts";
+import type { TooltipContentProps } from "recharts";
 import { TrendingDown } from "lucide-react";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -56,11 +56,12 @@ interface ConvergenceChartProps {
 
 // ── Tooltip ───────────────────────────────────────────────────────────────────
 
-function CustomTooltip({ active, payload, label }: TooltipProps<number, string>) {
+function CustomTooltip({ active, payload, label }: TooltipContentProps) {
   if (!active || !payload || payload.length === 0) return null;
-  // payload[0].value is typed as number | undefined by Recharts' TooltipProps.
-  // At runtime it is always number | null for our bestFitness dataKey.
-  const raw = payload[0].value;
+  // payload[0].value is typed as ValueType (number | string | ...) by Recharts.
+  // At runtime it is always number | null for our bestFitness dataKey, so we
+  // assert to number | undefined to satisfy formatFitness and the === 0 check.
+  const raw = payload[0].value as number | undefined;
 
   return (
     <div className="bg-gray-900 text-white text-[11px] rounded-xl px-3 py-2 shadow-lg">
@@ -156,7 +157,7 @@ export default function ConvergenceChart({ generations }: ConvergenceChartProps)
 
             {/* Tooltip */}
             <Tooltip
-              content={<CustomTooltip />}
+              content={CustomTooltip}
               cursor={{ stroke: "#3B96FF", strokeWidth: 1, strokeDasharray: "4 2" }}
             />
 

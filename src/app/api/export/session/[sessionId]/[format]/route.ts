@@ -29,11 +29,12 @@ type ExportFormat = typeof VALID_FORMATS[number];
 
 export async function GET(
   _request: NextRequest,
-  { params }: { params: { sessionId: string; format: string } },
+  { params }: { params: Promise<{ sessionId: string; format: string }> },
 ): Promise<NextResponse> {
   try {
+    const { sessionId: rawSessionId, format: rawFormat } = await params;
     // ── 1. Validate sessionId ──────────────────────────────────────────────
-    const parsed = timetableSessionParamSchema.safeParse({ sessionId: params.sessionId });
+    const parsed = timetableSessionParamSchema.safeParse({ sessionId: rawSessionId });
     if (!parsed.success) {
       return NextResponse.json(
         { success: false, message: 'Validation failed', errors: formatZodErrors(parsed.error) },
@@ -43,12 +44,11 @@ export async function GET(
     const { sessionId } = parsed.data;
 
     // ── 2. Validate format ─────────────────────────────────────────────────
-    const rawFormat = params.format;
     if (!(VALID_FORMATS as readonly string[]).includes(rawFormat)) {
       return NextResponse.json(
         {
           success: false,
-          message: `Unsupported format '${params.format}'. Valid formats: ${VALID_FORMATS.join(', ')}.`,
+          message: `Unsupported format '${rawFormat}'. Valid formats: ${VALID_FORMATS.join(', ')}.`,
         },
         { status: 400 },
       );
@@ -251,7 +251,7 @@ export async function GET(
         { name: 'By Room',     entries: byRoom },
       ]);
 
-      return new NextResponse(buffer, {
+      return new NextResponse(new Uint8Array(buffer), {
         status:  200,
         headers: {
           'Content-Type':        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -266,7 +266,7 @@ export async function GET(
     const subtitle = `${session.term.label} · ${session.status}`;
     const buffer   = await buildPdf(entries, title, subtitle);
 
-    return new NextResponse(buffer, {
+    return new NextResponse(new Uint8Array(buffer), {
       status:  200,
       headers: {
         'Content-Type':        'application/pdf',

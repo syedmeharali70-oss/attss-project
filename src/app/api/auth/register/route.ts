@@ -1,59 +1,84 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { prisma } from '@/lib/prisma';
-import { hashPassword, verifyToken, createErrorResponse } from '@/lib/auth';
+import { NextRequest, NextResponse }       from 'next/server';
+import { prisma }                          from '@/lib/prisma';
+import { verifyToken, hashPassword,
+         createErrorResponse }             from '@/lib/auth';
+import { registerSchema, formatZodErrors } from '@/lib/validation';
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest): Promise<NextResponse> {
+  // ── Admin auth guard ────────────────────────────────────────────────────
+  const authHeader = request.headers.get('authorization');
+  const token      = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
+
+  if (!token) {
+    return NextResponse.json(createErrorResponse('Authentication required.', 401), { status: 401 });
+  }
+
+  // verifyToken is async — must be awaited
+  const decoded = await verifyToken(token);
+  if (!decoded || decoded.role.toLowerCase() !== 'admin') {
+    return NextResponse.json(
+      createErrorResponse('Access denied. Admin role required.', 403),
+      { status: 403 },
+    );
+  }
+
+  // ── Validate request body ───────────────────────────────────────────────
+  let rawBody: unknown;
   try {
-    const authHeader = request.headers.get('authorization');
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
-    
-    if (!token) {
-      return NextResponse.json(createErrorResponse('Authorization credentials missing', 401), { status: 401 });
-    }
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json(
+      createErrorResponse('Request body must be valid JSON.', 400),
+      { status: 400 },
+    );
+  }
 
-    const decoded = verifyToken(token);
-    if (!decoded || decoded.role.toLowerCase() !== 'admin') {
-      return NextResponse.json(createErrorResponse('Access denied. Admin role required.', 403), { status: 403 });
-    }
+  const parsed = registerSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { success: false, message: 'Validation failed', errors: formatZodErrors(parsed.error) },
+      { status: 400 },
+    );
+  }
 
-    const { email, password, role } = await request.json();
+  const { name, email, password, role } = parsed.data;
 
-    if (!email || !password || !role) {
-      return NextResponse.json({ success: false, message: 'Missing required fields.' }, { status: 400 });
-    }
-
-    // Check if email already exists
-    const existing = await prisma.user.findUnique({
-      where: { email },
-    });
-
+  try {
+    // ── Check for duplicate email ─────────────────────────────────────────
+    const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) {
-      return NextResponse.json({ success: false, message: 'This email is already registered' }, { status: 409 });
+      return NextResponse.json(
+        createErrorResponse('A user with this email address already exists.', 409),
+        { status: 409 },
+      );
     }
 
+    // ── Create user ───────────────────────────────────────────────────────
     const hashedPassword = await hashPassword(password);
-
-    // Exact direct insert into your verified table structure
     const newUser = await prisma.user.create({
       data: {
-        email: email,
-        passwordHash: hashedPassword,
-        role: role.toLowerCase(), // Matches 'admin' | 'faculty' | 'student'
-        isActive: true,
+        name,                           // required — was missing from original
+        email,
+        passwordHash:  hashedPassword,  // correct Prisma field name
+        role:          role.toLowerCase() as 'admin' | 'faculty' | 'student',
+        isActive:      true,
+      },
+      select: {
+        userId:    true,
+        name:      true,
+        email:     true,
+        role:      true,
+        createdAt: true,
       },
     });
 
-    return NextResponse.json({
-      success: true,
-      message: 'Account successfully initialized.',
-      user: { id: newUser.userId, email: newUser.email, role: newUser.role }
-    });
+    return NextResponse.json({ success: true, data: newUser }, { status: 201 });
 
-  } catch (error: any) {
-    console.error('Registration pipeline failure:', error);
+  } catch (error) {
+    console.error('POST /api/auth/register error:', error);
     return NextResponse.json(
-      { success: false, message: `Database Error: ${error.message || 'Internal failure'}` },
-      { status: 500 }
+      createErrorResponse('Failed to register user.', 500),
+      { status: 500 },
     );
   }
 }
