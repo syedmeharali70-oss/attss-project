@@ -33,16 +33,27 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
+import { writeAuditLog }             from '@/lib/auditService';
 import { loadSchedulerData }         from '@/lib/scheduler/loader';
 import { runGA }                     from '@/lib/scheduler/engine';
 import { writeResults }              from '@/lib/scheduler/writer';
 import { SchedulerInputError }       from '@/lib/scheduler/types';
 
 export async function POST(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
   const { id } = await params;
+
+  // ── Extract authenticated userId ────────────────────────────────────────────
+  const rawUserId = request.headers.get('x-user-id');
+  const userId    = rawUserId ? parseInt(rawUserId, 10) : NaN;
+  if (!rawUserId || isNaN(userId)) {
+    return NextResponse.json(
+      { success: false, message: 'Authentication required' },
+      { status: 401 },
+    );
+  }
   // ── Parse session ID ───────────────────────────────────────────────────────
   const raw = parseInt(id, 10);
   if (isNaN(raw) || raw <= 0) {
@@ -103,6 +114,23 @@ export async function POST(
     // This eliminates one round-trip and avoids a failure window between the
     // successful writeResults() commit and a subsequent findUnique call.
     const { bestFitness, generationCount } = engineResult;
+
+    // Best-effort audit write — after the scheduler pipeline completes.
+    // This is naturally outside any $transaction (the scheduler doesn't use one).
+    await writeAuditLog({
+      entityType:  'scheduling_session',
+      entityId:    sessionId,
+      action:      'session_run',
+      performedBy: userId,
+      termId:      input.termId,
+      sessionId,
+      metadata:    {
+        fitnessScore:    bestFitness.score,
+        hardViolations:  bestFitness.hardViolations,
+        softViolations:  bestFitness.softViolations,
+        generationCount,
+      },
+    });
 
     return NextResponse.json({
       success: true,

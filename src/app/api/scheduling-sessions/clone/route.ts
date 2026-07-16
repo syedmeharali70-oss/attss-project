@@ -53,13 +53,24 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
+import { writeAuditLog }             from '@/lib/auditService';
 import { cloneSessionSchema, formatZodErrors } from '@/lib/validation';
 
 // ── POST handler ──────────────────────────────────────────────────────────────
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   try {
-    // ── 1. Parse and validate request body ────────────────────────────────
+    // ── 1. Extract authenticated userId ───────────────────────────────────
+    const rawUserId = request.headers.get('x-user-id');
+    const userId    = rawUserId ? parseInt(rawUserId, 10) : NaN;
+    if (!rawUserId || isNaN(userId)) {
+      return NextResponse.json(
+        { success: false, message: 'Authentication required' },
+        { status: 401 },
+      );
+    }
+
+    // ── 2. Parse and validate request body ────────────────────────────────
     let rawBody: unknown;
     try {
       rawBody = await request.json();
@@ -85,7 +96,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const [sourceSession, targetSession] = await Promise.all([
       prisma.schedulingSession.findUnique({
         where:  { sessionId: sourceSessionId },
-        select: { sessionId: true, status: true },
+        select: { sessionId: true, status: true, termId: true },
       }),
       prisma.schedulingSession.findUnique({
         where:  { sessionId: targetSessionId },
@@ -382,6 +393,17 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       }
 
       return { assignmentsCloned, assignmentsSkipped, constraintConfigsCloned };
+    });
+
+    // Best-effort audit write — after the primary transaction commits.
+    await writeAuditLog({
+      entityType:  'scheduling_session',
+      entityId:    targetSessionId,
+      action:      'clone',
+      performedBy: userId,
+      termId:      sourceSession.termId,
+      sessionId:   targetSessionId,
+      metadata:    { sourceSessionId, cloneAssignments, cloneConstraintConfigs },
     });
 
     return NextResponse.json({

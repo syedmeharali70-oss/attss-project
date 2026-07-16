@@ -125,6 +125,7 @@ enum ViolationSeverity {
 enum EditType {
   manual_edit   // written by PATCH /api/timetable-entries/[entryId]
   swap          // written by POST  /api/timetable-entries/swap
+  rollback      // written by POST  /api/timetable-versions/[versionId]/rollback
 }
 
 // ============================================================
@@ -149,6 +150,8 @@ model User {
   triggeredSessions   SchedulingSession[]  @relation("TriggeredBy")
   publishedTimetables PublishedTimetable[] @relation("PublishedBy")
   manualEditHistory   ManualEditHistory[]  @relation("EditedBy")
+  versionsCreated     TimetableVersion[]   @relation("VersionCreatedBy")
+  auditLogs           AuditLog[]           @relation("PerformedBy")
 
   @@map("users")
 }
@@ -201,58 +204,24 @@ model Faculty {
   timetableStaging         TimetableStaging[]
   sectionCourseAssignments SectionCourseAssignment[]
   workloadPolicy           FacultyWorkloadPolicy?
+  timetableVersionEntries  TimetableVersionEntry[]
 
   @@map("faculty")
 }
 
 // ============================================================
 // FACULTY_WORKLOAD_POLICY  (1-to-1 with Faculty)
-//
-//  Stores per-faculty scheduling constraints consumed by the
-//  GA fitness function. One row per faculty member.
-//
-//  Field behaviour by faculty type:
-//
-//  permanent:
-//    maxWeeklyHours    — optional override; falls back to Faculty.maxWeeklyHours
-//    maxCoursesPerSem  — null = no cap (full workload allowed)
-//    contractStart     — null (permanent staff; no fixed-term contract)
-//    contractEnd       — null
-//
-//  visiting:
-//    maxWeeklyHours    — typically low (e.g. 6); required in practice
-//    maxCoursesPerSem  — typically 1-2; set per-person
-//    contractStart     — start of visiting period
-//    contractEnd       — end of visiting period; algorithm skips if past term end
-//
-//  contractual:
-//    maxWeeklyHours    — defined by contract
-//    maxCoursesPerSem  — optional cap
-//    contractStart     — required
-//    contractEnd       — nullable (rolling contracts)
-//    contractRef       — reference number / document ID for admin records
 // ============================================================
 
 model FacultyWorkloadPolicy {
   policyId          Int       @id @default(autoincrement()) @map("policy_id")
   facultyId         Int       @unique @map("faculty_id")
-
-  // Overrides Faculty.maxWeeklyHours when not null
   maxWeeklyHours    Int?      @map("max_weekly_hours") @db.TinyInt
-
-  // null = no course cap (used for permanent faculty)
   maxCoursesPerSem  Int?      @map("max_courses_per_sem") @db.TinyInt
-
-  // Contract date window — required for visiting/contractual, null for permanent
   contractStart     DateTime? @map("contract_start") @db.Date
   contractEnd       DateTime? @map("contract_end") @db.Date
-
-  // Optional reference for admin use (e.g. contract document ID)
   contractRef       String?   @map("contract_ref") @db.VarChar(100)
-
-  // Free-text notes visible to admin (e.g. "Available Mon-Wed only this term")
   notes             String?   @db.VarChar(500)
-
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @updatedAt @map("updated_at")
 
@@ -284,8 +253,6 @@ model FacultyDepartment {
 
 // ============================================================
 // NEW — BUILDING  (change 2)
-//  Intentionally minimal: id, name, code, and the rooms
-//  back-relation only. No floorCount or other fields.
 // ============================================================
 
 model Building {
@@ -300,18 +267,13 @@ model Building {
 }
 
 // ============================================================
-// 5. ROOM  ── MODIFIED (change 2) ───────────────────────────
-//  building (String?) replaced by buildingId (FK to Building).
-//  Unique constraint moves from [roomNumber, building] to
-//  [buildingId, roomNumber].
+// 5. ROOM  ── MODIFIED (change 2)
 // ============================================================
 
 model Room {
   roomId     Int      @id @default(autoincrement()) @map("room_id")
   roomNumber String   @map("room_number") @db.VarChar(20)
-  // ── CHANGED: was `building String?` ─────────────────────────
   buildingId Int      @map("building_id")
-  // ─────────────────────────────────────────────────────────
   roomType   RoomType @default(lecture_hall) @map("room_type")
   capacity   Int      @db.SmallInt
   isActive   Boolean  @default(true) @map("is_active")
@@ -324,6 +286,7 @@ model Room {
   timetableEntries          TimetableEntry[]
   timetableStaging          TimetableStaging[]
   sectionCourseAssignments  SectionCourseAssignment[]
+  timetableVersionEntries   TimetableVersionEntry[]
 
   @@unique([buildingId, roomNumber], map: "uq_room_number_building")
   @@index([roomType, isActive], map: "ix_rooms_type_active")
@@ -387,8 +350,7 @@ model Curriculum {
 }
 
 // ============================================================
-// 9. COURSE  ── MODIFIED (change 4) ─────────────────────────
-//  Added: requiredEquipment, maxStudentsPerSession
+// 9. COURSE  ── MODIFIED (change 4)
 // ============================================================
 
 model Course {
@@ -399,10 +361,8 @@ model Course {
   creditTheory Int        @default(3) @map("credit_theory") @db.TinyInt
   creditLab    Int        @default(0) @map("credit_lab") @db.TinyInt
   courseType   CourseType @default(pure_theory) @map("course_type")
-  // ── NEW ───────────────────────────────────────────────────
   requiredEquipment     String? @map("required_equipment") @db.VarChar(255)
   maxStudentsPerSession Int     @default(60) @map("max_students_per_session")
-  // ─────────────────────────────────────────────────────────
   isActive     Boolean    @default(true) @map("is_active")
   createdAt    DateTime   @default(now()) @map("created_at")
   updatedAt    DateTime   @updatedAt @map("updated_at")
@@ -415,6 +375,7 @@ model Course {
   timetableEntries         TimetableEntry[]
   timetableStaging         TimetableStaging[]
   sectionCourseAssignments SectionCourseAssignment[]
+  timetableVersionEntries  TimetableVersionEntry[]
 
   @@index([departmentId], map: "ix_course_dept")
   @@index([courseType], map: "ix_course_type")
@@ -490,8 +451,7 @@ model FacultyCourseExpertise {
 }
 
 // ============================================================
-// 14. SECTION  ── MODIFIED (change 3) ───────────────────────
-//  Added: shift
+// 14. SECTION  ── MODIFIED (change 3)
 // ============================================================
 
 model Section {
@@ -500,13 +460,7 @@ model Section {
   semesterNumber  Int      @map("semester_number") @db.TinyInt
   sectionLabel    String   @map("section_label") @db.VarChar(10)
   enrollmentCount Int      @default(0) @map("enrollment_count") @db.SmallInt
-  // ── NEW ───────────────────────────────────────────────────
-  // Plain admin-settable field. No backend logic or DB
-  // constraint ties this to sectionLabel -- defaulting to
-  // MORNING in the section creation form UI is the recommended
-  // convenience, not a schema-enforced rule.
   shift           Shift    @default(MORNING)
-  // ─────────────────────────────────────────────────────────
   isActive        Boolean  @default(true) @map("is_active")
   createdAt       DateTime @default(now()) @map("created_at")
 
@@ -514,6 +468,7 @@ model Section {
   timetableEntries         TimetableEntry[]
   timetableStaging         TimetableStaging[]
   sectionCourseAssignments SectionCourseAssignment[]
+  timetableVersionEntries  TimetableVersionEntry[]
 
   @@unique([curriculumId, semesterNumber, sectionLabel], map: "uq_section")
   @@index([curriculumId, semesterNumber], map: "ix_section_semester")
@@ -533,9 +488,10 @@ model TimeSlot {
   durationMins Int       @map("duration_mins") @db.SmallInt
   isActive     Boolean   @default(true) @map("is_active")
 
-  facultyAvailability FacultyAvailability[]
-  timetableEntries    TimetableEntry[]
-  timetableStaging    TimetableStaging[]
+  facultyAvailability     FacultyAvailability[]
+  timetableEntries        TimetableEntry[]
+  timetableStaging        TimetableStaging[]
+  timetableVersionEntries TimetableVersionEntry[]
 
   @@unique([dayOfWeek, startTime], map: "uq_slot_day_time")
   @@index([dayOfWeek], map: "ix_slot_day")
@@ -573,6 +529,8 @@ model AcademicTerm {
 
   schedulingSessions  SchedulingSession[]
   publishedTimetables PublishedTimetable[]
+  timetableVersions   TimetableVersion[]
+  auditLogs           AuditLog[]
 
   @@map("academic_terms")
 }
@@ -603,6 +561,8 @@ model SchedulingSession {
   timetableEntries         TimetableEntry[]
   constraintViolations     ConstraintViolation[]
   publishedTimetable       PublishedTimetable?
+  timetableVersions        TimetableVersion[]
+  auditLogs                AuditLog[]
 
   @@index([termId], map: "ix_ss_term")
   @@index([status], map: "ix_ss_status")
@@ -643,8 +603,6 @@ model SectionCourseAssignment {
   roomId              Int?     @map("room_id")
   isElective          Boolean  @default(false) @map("is_elective")
   isRepeat            Boolean  @default(false) @map("is_repeat")
-  // Set to false by admin to override workload policy for this
-  // specific assignment (e.g. permanent faculty taking extra load)
   respectsFacultyPolicy Boolean @default(true) @map("respects_faculty_policy")
   overrideNotes       String?  @map("override_notes") @db.VarChar(255)
   createdAt           DateTime @default(now()) @map("created_at")
@@ -697,23 +655,23 @@ model TimetableStaging {
 // ============================================================
 
 model TimetableEntry {
-  entryId    Int       @id @default(autoincrement()) @map("entry_id")
-  sessionId  Int       @map("session_id")
-  sectionId  Int       @map("section_id")
-  courseId   Int       @map("course_id")
-  facultyId  Int       @map("faculty_id")
-  roomId     Int       @map("room_id")
-  slotId     Int       @map("slot_id")
-  entryType         EntryType @default(theory) @map("entry_type")
-  isOverride        Boolean   @default(false) @map("is_override")
-  isManuallyEdited  Boolean   @default(false) @map("is_manually_edited")
+  entryId          Int       @id @default(autoincrement()) @map("entry_id")
+  sessionId        Int       @map("session_id")
+  sectionId        Int       @map("section_id")
+  courseId         Int       @map("course_id")
+  facultyId        Int       @map("faculty_id")
+  roomId           Int       @map("room_id")
+  slotId           Int       @map("slot_id")
+  entryType        EntryType @default(theory) @map("entry_type")
+  isOverride       Boolean   @default(false) @map("is_override")
+  isManuallyEdited Boolean   @default(false) @map("is_manually_edited")
 
-  session              SchedulingSession    @relation(fields: [sessionId], references: [sessionId])
-  section              Section              @relation(fields: [sectionId], references: [sectionId])
-  course               Course               @relation(fields: [courseId], references: [courseId])
-  faculty              Faculty              @relation(fields: [facultyId], references: [facultyId])
-  room                 Room                 @relation(fields: [roomId], references: [roomId])
-  slot                 TimeSlot             @relation(fields: [slotId], references: [slotId])
+  session              SchedulingSession     @relation(fields: [sessionId], references: [sessionId])
+  section              Section               @relation(fields: [sectionId], references: [sectionId])
+  course               Course                @relation(fields: [courseId], references: [courseId])
+  faculty              Faculty               @relation(fields: [facultyId], references: [facultyId])
+  room                 Room                  @relation(fields: [roomId], references: [roomId])
+  slot                 TimeSlot              @relation(fields: [slotId], references: [slotId])
   constraintViolations ConstraintViolation[]
   manualEditHistory    ManualEditHistory[]
 
@@ -753,16 +711,22 @@ model ConstraintViolation {
 // ============================================================
 
 model PublishedTimetable {
-  publishId   Int      @id @default(autoincrement()) @map("publish_id")
-  sessionId   Int      @unique @map("session_id")
-  termId      Int      @unique @map("term_id")
-  publishedBy Int      @map("published_by")
-  publishedAt DateTime @default(now()) @map("published_at")
-  notes       String?  @db.VarChar(500)
+  publishId       Int      @id @default(autoincrement()) @map("publish_id")
+  sessionId       Int      @unique @map("session_id")
+  termId          Int      @unique @map("term_id")
+  publishedBy     Int      @map("published_by")
+  publishedAt     DateTime @default(now()) @map("published_at")
+  notes           String?  @db.VarChar(500)
+  // Phase 27A: nullable pointer to the currently active version snapshot.
+  // NULL = no version has been saved yet for this published timetable.
+  // Updated atomically by version-create and rollback operations.
+  // ON DELETE SET NULL ensures a deleted version clears this pointer safely.
+  activeVersionId Int?     @map("active_version_id")
 
-  session         SchedulingSession @relation(fields: [sessionId], references: [sessionId])
-  term            AcademicTerm      @relation(fields: [termId], references: [termId])
-  publishedByUser User              @relation("PublishedBy", fields: [publishedBy], references: [userId])
+  session         SchedulingSession  @relation(fields: [sessionId],       references: [sessionId])
+  term            AcademicTerm       @relation(fields: [termId],          references: [termId])
+  publishedByUser User               @relation("PublishedBy", fields: [publishedBy], references: [userId])
+  activeVersion   TimetableVersion?  @relation("ActiveVersion", fields: [activeVersionId], references: [versionId])
 
   @@map("published_timetables")
 }
@@ -804,25 +768,211 @@ model ManualEditHistory {
 
   // After-state: the field values written by this edit.
   // Null when the corresponding field was not changed.
-  // Stored alongside previous values so each row is a self-contained diff —
-  // no chained-row inference needed to reconstruct a historical snapshot.
   newFacultyId      Int?      @map("new_faculty_id")
   newRoomId         Int?      @map("new_room_id")
   newSlotId         Int?      @map("new_slot_id")
 
   // Optional administrative annotation explaining why the edit was made.
-  // Serves as the "why" component of the who/what/when/why audit record.
   editReason        String?   @map("edit_reason")   @db.VarChar(500)
 
   // Extensibility field for future phases (Phase 27 versioning, Phase 28 audit).
-  // May carry additional metadata beyond the three typed FK fields above.
   changeSummary     Json?     @map("change_summary")
 
-  entry        TimetableEntry @relation(fields: [entryId],  references: [entryId])
-  editedByUser User           @relation("EditedBy", fields: [editedBy], references: [userId])
+  // Phase 27A: set when editType = 'rollback'; identifies the version being restored.
+  // ON DELETE SET NULL: history row preserved even if source version is deleted.
+  sourceVersionId   Int?      @map("source_version_id")
 
-  @@index([entryId],  map: "ix_meh_entry")
-  @@index([editedBy], map: "ix_meh_editor")
-  @@index([editType], map: "ix_meh_type")
+  entry         TimetableEntry    @relation(fields: [entryId],         references: [entryId])
+  editedByUser  User              @relation("EditedBy", fields: [editedBy], references: [userId])
+  sourceVersion TimetableVersion? @relation("SourceVersion", fields: [sourceVersionId], references: [versionId])
+
+  @@index([entryId],        map: "ix_meh_entry")
+  @@index([editedBy],       map: "ix_meh_editor")
+  @@index([editType],       map: "ix_meh_type")
+  @@index([sourceVersionId], map: "ix_meh_source_version")
   @@map("manual_edit_history")
+}
+
+// ============================================================
+// 27. TIMETABLE_VERSION
+// Immutable named checkpoint of the full timetable state.
+// Created explicitly by admin action ("Save as Version") or
+// by a rollback operation (which always creates a NEW version
+// rather than reactivating an existing one). Never mutated
+// after creation.
+// ============================================================
+
+model TimetableVersion {
+  versionId     Int      @id @default(autoincrement()) @map("version_id")
+  termId        Int      @map("term_id")
+  sessionId     Int      @map("session_id")
+
+  // Monotonically increasing per term. Computed at INSERT time as
+  // COALESCE(MAX(version_number), 0) + 1 WHERE term_id = X, inside
+  // a transaction to prevent gaps or duplicates under concurrent creates.
+  versionNumber Int      @map("version_number")
+
+  // Admin-supplied label (e.g. "Post-Eid adjustment", "Rollback to V2").
+  label         String   @map("label") @db.VarChar(100)
+
+  // Optional extended description.
+  description   String?  @map("description") @db.VarChar(500)
+
+  createdBy     Int      @map("created_by")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  // Denormalised count of timetable_version_entries rows for this version.
+  // Set at creation time; never updated.
+  entryCount    Int      @map("entry_count")
+
+  term          AcademicTerm             @relation(fields: [termId],    references: [termId])
+  session       SchedulingSession        @relation(fields: [sessionId], references: [sessionId])
+  createdByUser User                     @relation("VersionCreatedBy", fields: [createdBy], references: [userId])
+  entries       TimetableVersionEntry[]
+
+  // Back-relations from models that hold a FK to this version.
+  activeForPublications PublishedTimetable[] @relation("ActiveVersion")
+  editHistoryReferences ManualEditHistory[]  @relation("SourceVersion")
+
+  @@unique([termId, versionNumber], map: "uq_tv_term_version")
+  @@index([termId],    map: "ix_tv_term")
+  @@index([sessionId], map: "ix_tv_session")
+  @@map("timetable_versions")
+}
+
+// ============================================================
+// 28. TIMETABLE_VERSION_ENTRY
+// One row per TimetableEntry captured in a TimetableVersion
+// snapshot. Stores FK values only — no denormalised display
+// fields. FK ON DELETE RESTRICT on all dimension tables ensures
+// references remain valid for the lifetime of the snapshot.
+// ============================================================
+
+model TimetableVersionEntry {
+  versionEntryId   Int       @id @default(autoincrement()) @map("version_entry_id")
+  versionId        Int       @map("version_id")
+
+  // Plain INT (not a FK) — live entries may be mutated after snapshot.
+  // Used only for diff queries: JOIN ON entry_id = entry_id.
+  entryId          Int       @map("entry_id")
+
+  sectionId        Int       @map("section_id")
+  courseId         Int       @map("course_id")
+  facultyId        Int       @map("faculty_id")
+  roomId           Int       @map("room_id")
+  slotId           Int       @map("slot_id")
+  entryType        EntryType @map("entry_type")
+  isOverride       Boolean   @map("is_override")
+  isManuallyEdited Boolean   @map("is_manually_edited")
+
+  version  TimetableVersion @relation(fields: [versionId],  references: [versionId], onDelete: Cascade)
+  section  Section          @relation(fields: [sectionId],  references: [sectionId])
+  course   Course           @relation(fields: [courseId],   references: [courseId])
+  faculty  Faculty          @relation(fields: [facultyId],  references: [facultyId])
+  room     Room             @relation(fields: [roomId],     references: [roomId])
+  slot     TimeSlot         @relation(fields: [slotId],     references: [slotId])
+
+  @@index([versionId],                    map: "ix_tve_version")
+  @@index([entryId],                      map: "ix_tve_entry")
+  @@index([versionId, sectionId, slotId], map: "ix_tve_section_slot")
+  @@map("timetable_version_entries")
+}
+
+// ============================================================
+// 29. AUDIT_LOG
+//
+// Unified enterprise audit trail across all entity types.
+// Records who performed what action, when, on which entity.
+//
+// Architecture decisions (Phase 28 review, frozen):
+//   - writeAuditLog() executes AFTER the primary transaction
+//     commits, using the root Prisma client (never tx).
+//     Audit is best-effort: failure never affects the business
+//     operation.
+//   - entityId is a plain INT (no FK) — polymorphic reference
+//     to the affected entity row, resolved via entityType.
+//   - termId and sessionId are nullable denormalized context
+//     columns to support filtering without joins.
+//   - oldValue stores the changeSummary snapshot (identical
+//     shape to ManualEditHistory.changeSummary) for entry-level
+//     operations. null for non-entry operations.
+//   - newValue is reserved for future use; always null in Phase 28.
+//   - metadata carries action-specific context and, for entry
+//     operations, a manualEditHistoryId cross-reference.
+//
+// Entity type values:
+//   'timetable_entry'     — TimetableEntry (manual_edit, swap)
+//   'scheduling_session'  — SchedulingSession (session_run, clone)
+//   'published_timetable' — PublishedTimetable (publish)
+//   'timetable_version'   — TimetableVersion (rollback, version_created)
+//
+// Action values:
+//   'manual_edit' | 'swap' | 'rollback' | 'session_run' |
+//   'publish' | 'clone' | 'version_created'
+// ============================================================
+
+model AuditLog {
+  logId         Int      @id @default(autoincrement()) @map("log_id")
+
+  // The type of entity affected. One of the four domain values listed above.
+  entityType    String   @map("entity_type")  @db.VarChar(50)
+
+  // The PK of the affected entity row. Plain INT — no FK because
+  // entityId may point to different tables depending on entityType.
+  // Audit rows deliberately outlive the entities they describe.
+  entityId      Int      @map("entity_id")
+
+  // The operation that occurred.
+  action        String   @map("action")       @db.VarChar(80)
+
+  // The admin who performed the action.
+  performedBy   Int      @map("performed_by")
+
+  // Timestamp of the audit event (matches the resolution of other
+  // datetime fields in the schema).
+  performedAt   DateTime @default(now())      @map("performed_at")
+
+  // Denormalized context columns for efficient filtering without joins.
+  // Set null if not applicable to the action (e.g. session_run has termId
+  // but a future cross-term action might not).
+  termId        Int?     @map("term_id")
+  sessionId     Int?     @map("session_id")
+
+  // Before-state snapshot.
+  // For manual_edit: identical shape to ManualEditHistory.changeSummary
+  //   e.g. { "faculty": { "previous": 5, "new": 7 } }
+  // For swap: { "entryIdA": { prev fields }, "entryIdB": { prev fields } }
+  // For all other actions: null.
+  oldValue      Json?    @map("old_value")
+
+  // Reserved for future use. Always null in Phase 28.
+  newValue      Json?    @map("new_value")
+
+  // Action-specific context. Always present for every action.
+  // For entry operations: includes manualEditHistoryId for traceability.
+  // For non-entry operations: includes entity-specific identifiers.
+  // See architecture decision document for per-action shape.
+  metadata      Json?    @map("metadata")
+
+  // Relations
+  performedByUser User              @relation("PerformedBy", fields: [performedBy], references: [userId])
+  // termId and sessionId are nullable FKs with ON DELETE SET NULL so that
+  // audit rows are preserved even if the referenced term or session is deleted.
+  term            AcademicTerm?     @relation(fields: [termId],    references: [termId])
+  session         SchedulingSession? @relation(fields: [sessionId], references: [sessionId])
+
+  // ── Indexes ────────────────────────────────────────────────────────────────
+  // ix_al_entity:       all events for a specific entity (e.g. entry #42)
+  // ix_al_performer:    all events performed by a specific admin
+  // ix_al_term:         all events for a term, newest first (primary UI query)
+  // ix_al_action:       filter by action type across all terms
+  // ix_al_performed_at: global chronological feed
+  // ix_al_session:      all events for a specific session (analytics use)
+  @@index([entityType, entityId], map: "ix_al_entity")
+  @@index([performedBy],          map: "ix_al_performer")
+  @@index([termId, performedAt],  map: "ix_al_term")
+  @@index([action, performedAt],  map: "ix_al_action")
+  @@index([performedAt],          map: "ix_al_performed_at")
+  @@index([sessionId],            map: "ix_al_session")
+  @@map("audit_logs")
 }

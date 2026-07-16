@@ -39,6 +39,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
+import { writeAuditLog }             from '@/lib/auditService';
 import { swapTimetableEntriesSchema,
          formatZodErrors }           from '@/lib/validation';
 
@@ -56,6 +57,7 @@ function isPrismaKnownError(err: unknown): err is { code: string; meta?: unknown
 const ENTRY_SELECT = {
   entryId:          true,
   sessionId:        true,
+  session:          { select: { termId: true, status: true } },
   sectionId:        true,
   facultyId:        true,
   roomId:           true,
@@ -63,7 +65,6 @@ const ENTRY_SELECT = {
   entryType:        true,
   isOverride:       true,
   isManuallyEdited: true,
-  session: { select: { status: true } },
 } as const;
 
 // Response select — omits session, sectionId (not needed by caller)
@@ -384,7 +385,7 @@ export async function POST(
       const changeSummaryB = { [swapField]: { previous: bOldValue, new: aOldValue } };
 
       // INSERT ManualEditHistory for entry A.
-      await tx.manualEditHistory.create({
+      const historyA = await tx.manualEditHistory.create({
         data: {
           entryId:   entryIdA,
           editedBy:  userId,
@@ -400,10 +401,11 @@ export async function POST(
           newRoomId:    swapField === 'room'    ? bOldValue : null,
           newSlotId:    swapField === 'slot'    ? bOldValue : null,
         },
+        select: { editId: true },
       });
 
       // INSERT ManualEditHistory for entry B.
-      await tx.manualEditHistory.create({
+      const historyB = await tx.manualEditHistory.create({
         data: {
           entryId:   entryIdB,
           editedBy:  userId,
@@ -419,18 +421,35 @@ export async function POST(
           newRoomId:    swapField === 'room'    ? aOldValue : null,
           newSlotId:    swapField === 'slot'    ? aOldValue : null,
         },
+        select: { editId: true },
       });
 
       // DELETE stale constraint violations for both entries.
       await tx.constraintViolation.deleteMany({ where: { entryId: entryIdA } });
       await tx.constraintViolation.deleteMany({ where: { entryId: entryIdB } });
 
-      return { entryA: updatedA, entryB: updatedB };
+      return { entryA: updatedA, entryB: updatedB,
+               editIdA: historyA.editId, editIdB: historyB.editId,
+               changeSummaryA, changeSummaryB };
+    });
+
+    // Best-effort audit write — one record for the swap operation.
+    await writeAuditLog({
+      entityType:  'timetable_entry',
+      entityId:    entryIdA,
+      action:      'swap',
+      performedBy: userId,
+      termId:      entryA.session.termId,
+      sessionId:   entryA.sessionId,
+      oldValue:    { [entryIdA]: result.changeSummaryA, [entryIdB]: result.changeSummaryB },
+      metadata:    { entryIdA, entryIdB, swapField,
+                     manualEditHistoryIdA: result.editIdA,
+                     manualEditHistoryIdB: result.editIdB },
     });
 
     return NextResponse.json({
       success: true,
-      data:    result,
+      data:    { entryA: result.entryA, entryB: result.entryB },
     });
 
   } catch (err: unknown) {

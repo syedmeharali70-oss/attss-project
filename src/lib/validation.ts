@@ -1157,6 +1157,112 @@ export const swapTimetableEntriesSchema = z
 // Used in every API route to return structured error responses.
 // ============================================================
 
+// ============================================================
+// PHASE 27 — Timetable Versioning & Rollback
+// ============================================================
+
+/**
+ * Body schema for POST /api/timetable-versions.
+ * Creates an explicit named snapshot of the current live timetable.
+ * Only available for terms that have an active published timetable.
+ */
+export const createVersionSchema = z.object({
+  termId:      z.number().int('termId must be an integer').positive('termId must be a positive integer'),
+  label:       z.string().trim().min(1, 'label is required').max(100, 'label must be at most 100 characters'),
+  description: z.string().trim().max(500, 'description must be at most 500 characters').optional().nullable(),
+});
+
+/**
+ * Body schema for POST /api/timetable-versions/[versionId]/rollback.
+ * Restores the live timetable to the state recorded in a named version.
+ * Always creates a NEW immutable version (never reactivates the old one).
+ * reason is stored as the new version's description and as editReason on
+ * each ManualEditHistory row written by the rollback transaction.
+ */
+export const rollbackVersionSchema = z.object({
+  reason: z.string().trim().max(500, 'reason must be at most 500 characters').optional().nullable(),
+});
+
+// ============================================================
+// PHASE 24 — SCHEDULER ANALYTICS
+// ============================================================
+
+/**
+ * Query parameters for GET /api/analytics/sessions.
+ * All filters are optional; omitting all returns data across all sessions.
+ * `preset` is a convenience shorthand resolved server-side:
+ *   "7d"  → last 7 days   (from = NOW - 7 days)
+ *   "30d" → last 30 days
+ *   "90d" → last 90 days
+ * If both `preset` and `from`/`to` are supplied, `from`/`to` take precedence.
+ */
+export const analyticsQuerySchema = z.object({
+  termId:  z.coerce.number().int().positive().optional(),
+  from:    z.string().datetime({ offset: true }).optional(),
+  to:      z.string().datetime({ offset: true }).optional(),
+  preset:  z.enum(['7d', '30d', '90d']).optional(),
+  page:    z.coerce.number().int().min(1).optional().default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).optional().default(25),
+  sortBy:  z.enum([
+    'createdAt', 'fitnessScore', 'hardViolations', 'softViolations',
+  ]).optional().default('createdAt'),
+  sortDir: z.enum(['asc', 'desc']).optional().default('desc'),
+});
+
+export type AnalyticsQuery = z.infer<typeof analyticsQuerySchema>;
+
+// ============================================================
+// PHASE 28 — AUDIT LOG
+// ============================================================
+
+/**
+ * Query parameters for GET /api/audit-log.
+ * All filters are optional; omitting them returns all records
+ * subject to pagination defaults (page 1, pageSize 50).
+ */
+export const auditLogQuerySchema = z.object({
+  termId:      z.coerce.number().int().positive().optional(),
+  sessionId:   z.coerce.number().int().positive().optional(),
+  entityType:  z.enum([
+    'timetable_entry',
+    'scheduling_session',
+    'published_timetable',
+    'timetable_version',
+  ]).optional(),
+  action: z.enum([
+    'manual_edit',
+    'swap',
+    'rollback',
+    'session_run',
+    'publish',
+    'clone',
+    'version_created',
+  ]).optional(),
+  performedBy: z.coerce.number().int().positive().optional(),
+  from:        z.string().datetime({ offset: true }).optional(),
+  to:          z.string().datetime({ offset: true }).optional(),
+  page:        z.coerce.number().int().min(1).optional().default(1),
+  pageSize:    z.coerce.number().int().min(1).max(200).optional().default(50),
+}).refine(
+  (data) => {
+    if (data.from !== undefined && data.to !== undefined) {
+      return new Date(data.from) <= new Date(data.to);
+    }
+    return true;
+  },
+  {
+    message: '`from` must be earlier than or equal to `to`',
+    path:    ['from'],
+  },
+);
+
+export type AuditLogQuery = z.infer<typeof auditLogQuerySchema>;
+
+// ============================================================
+// UTILITY — Zod error formatter
+// Used in every API route to return structured error responses.
+// ============================================================
+
 export function formatZodErrors(error: import("zod").ZodError) {
   // Zod 4 removed ZodError.errors (v3 alias); only .issues remains.
   return error.issues.map((err) => ({

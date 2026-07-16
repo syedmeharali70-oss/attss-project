@@ -24,7 +24,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useRouter, useSearchParams, usePathname } from "next/navigation";
-import { ArrowLeft, AlertCircle, CheckCircle2 } from "lucide-react";
+import { ArrowLeft, AlertCircle, CheckCircle2, History, BookmarkPlus } from "lucide-react";
 
 import SessionSummaryCard, { type SessionSummary } from "@/components/timetable-result/SessionSummaryCard";
 import TimetableFilters, {
@@ -37,6 +37,8 @@ import PublishConfirmDialog from "@/components/timetable-result/PublishConfirmDi
 import EditEntryModal,      { type FacultyOption, type RoomOption, type SlotOption }
                            from "@/components/timetable-result/EditEntryModal";
 import SwapEntriesModal    from "@/components/timetable-result/SwapEntriesModal";
+import SaveVersionModal    from "@/components/timetable-result/SaveVersionModal";
+import VersionHistoryPanel from "@/components/timetable-result/VersionHistoryPanel";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -125,6 +127,12 @@ export default function TimetableResultPage() {
   const [rooms,              setRooms]              = useState<RoomOption[]>([]);
   const [slots,              setSlots]              = useState<SlotOption[]>([]);
 
+  // ── Phase 27F: versioning state ──────────────────────────────────────────
+  const [activeVersionId,    setActiveVersionId]    = useState<number | null>(null);
+  const [activeVersionNum,   setActiveVersionNum]   = useState<number | null>(null);
+  const [saveVersionOpen,    setSaveVersionOpen]    = useState(false);
+  const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
+
   // ── Filter state — initialized from URL params, kept in sync ───────────────
   // Initialised from current URL params. A separate useEffect keeps the React
   // state in sync whenever searchParams changes (browser Back/Forward navigation,
@@ -199,6 +207,24 @@ export default function TimetableResultPage() {
   }, [sessionId, getAuthHeaders]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
+
+  // ── Phase 27F: refresh active version badge ──────────────────────────────────
+  const refreshActiveVersion = useCallback(async () => {
+    if (!session || session.status !== "published") return;
+    const termId = session.term.termId;
+    try {
+      const res  = await fetch(`/api/timetable-versions?termId=${termId}`, { headers: getAuthHeaders() });
+      const json = await res.json();
+      if (!json.success) return;
+      setActiveVersionId(json.data.activeVersionId);
+      const active = json.data.versions.find(
+        (v: { versionId: number; versionNumber: number }) => v.versionId === json.data.activeVersionId,
+      );
+      setActiveVersionNum(active?.versionNumber ?? null);
+    } catch { /* non-fatal — badge stays empty */ }
+  }, [session, getAuthHeaders]);
+
+  useEffect(() => { void refreshActiveVersion(); }, [refreshActiveVersion]);
 
   // ── Publish success handler ──────────────────────────────────────────────────
   const handlePublishSuccess = useCallback((publishedAt: string) => {
@@ -339,6 +365,44 @@ export default function TimetableResultPage() {
             onPublish={() => setPublishDialogOpen(true)}
           />
 
+          {/* Phase 27F: version badge + actions (published sessions only) */}
+          {session.status === "published" && (
+            <div className="flex items-center justify-between px-4 py-2.5 bg-white
+                            rounded-xl border border-gray-100 shadow-[0_2px_8px_rgba(0,0,0,0.02)]">
+              <div className="flex items-center gap-2">
+                {activeVersionNum !== null ? (
+                  <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg
+                                   bg-[#EEF5FF] text-[#3B96FF] text-[11px] font-semibold">
+                    <CheckCircle2 size={11} />
+                    Version V{activeVersionNum} active
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-gray-400">No version saved yet</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setVersionHistoryOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200
+                             text-[11px] font-medium text-gray-500 hover:text-[#3B96FF]
+                             hover:border-[#3B96FF]/30 transition-all"
+                >
+                  <History size={12} />
+                  Version History
+                </button>
+                <button
+                  onClick={() => setSaveVersionOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg
+                             bg-[#3B96FF] text-white text-[11px] font-semibold
+                             hover:bg-[#2d84f0] transition-all shadow-sm"
+                >
+                  <BookmarkPlus size={12} />
+                  Save Version
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Filters — only rendered when there are entries to filter */}
           {entries.length > 0 && (
             <TimetableFilters
@@ -435,6 +499,36 @@ export default function TimetableResultPage() {
           onClose={() => { setSwapEntryA(null); setSwapEntryB(null); }}
           onSuccess={handleSwapSuccess}
           getAuthHeaders={getAuthHeaders}
+        />
+      )}
+
+      {/* Phase 27F: Save Version modal */}
+      {saveVersionOpen && session && (
+        <SaveVersionModal
+          termId={session.term.termId}
+          entryCount={entries.length}
+          getAuthHeaders={getAuthHeaders}
+          onClose={() => setSaveVersionOpen(false)}
+          onSuccess={() => { setSaveVersionOpen(false); void refreshActiveVersion(); }}
+        />
+      )}
+
+      {/* Phase 27F: Version History + compare + restore panel */}
+      {versionHistoryOpen && session && (
+        <VersionHistoryPanel
+          termId={session.term.termId}
+          currentVersionId={activeVersionId}
+          getAuthHeaders={getAuthHeaders}
+          onClose={() => setVersionHistoryOpen(false)}
+          onRestoreSuccess={() => {
+            // Sequential: wait for timetable data before refreshing the badge.
+            // fetchData() updates session (including term info); running
+            // refreshActiveVersion() after ensures it always reads settled state.
+            void (async () => {
+              await fetchData();
+              await refreshActiveVersion();
+            })();
+          }}
         />
       )}
     </>

@@ -1,64 +1,123 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { BookOpen, Users, Calendar } from "lucide-react";
+/**
+ * src/app/(dashboard)/page.tsx
+ *
+ * Dashboard Overview — the first page seen after login.
+ *
+ * This file is intentionally thin: it owns only state, the single fetch
+ * call, and layout. All data logic lives in src/lib/dashboard/dashboardApi.ts
+ * and all UI sections live in src/components/dashboard/.
+ */
 
-export default function DashboardPage() {
-  const [role, setRole] = useState<string | null>(null);
+import React, { useState, useEffect, useCallback } from "react";
+import { useRouter }                               from "next/navigation";
+import { AlertCircle }                             from "lucide-react";
 
-  useEffect(() => {
-    setRole(localStorage.getItem("role"));
+import DashboardOverviewHeader     from "@/components/dashboard/DashboardOverviewHeader";
+import DashboardKpiGrid            from "@/components/dashboard/DashboardKpiGrid";
+import DashboardSchedulerStatus    from "@/components/dashboard/DashboardSchedulerStatus";
+import DashboardActivityAndActions from "@/components/dashboard/DashboardActivityAndActions";
+import {
+  fetchDashboardData,
+  getDashboardAuthHeaders,
+}                                  from "@/lib/dashboard/dashboardApi";
+import type { DashboardData }      from "@/lib/dashboard/types";
+
+// ── Page ──────────────────────────────────────────────────────────────────────
+
+export default function DashboardOverviewPage() {
+  const router = useRouter();
+
+  const [userName,   setUserName]   = useState("Administrator");
+  const [data,       setData]       = useState<DashboardData | null>(null);
+  const [loading,    setLoading]    = useState(true);
+  const [loadError,  setLoadError]  = useState(false);
+  // Prevents rendering the page content until the client-side role check passes.
+  // Middleware is the primary guard; this is belt-and-suspenders.
+  const [authChecked, setAuthChecked] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError(false);
+    try {
+      const result = await fetchDashboardData(getDashboardAuthHeaders());
+      setData(result);
+    } catch {
+      setLoadError(true);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  const stats = [
-    { title: "Total Courses", count: "12", icon: BookOpen, color: "bg-blue-500" },
-    { title: "Total Faculty", count: "8", icon: Users, color: "bg-purple-500" },
-    { title: "Schedules Generated", count: "3", icon: Calendar, color: "bg-green-500" },
-  ];
+  useEffect(() => {
+    // Client-side RBAC guard — mirrors the middleware check.
+    // If a non-ADMIN somehow reaches this page (e.g. stale navigation cache),
+    // immediately redirect them rather than rendering admin data.
+    const role = localStorage.getItem("role")?.toUpperCase();
+    if (role !== "ADMIN") {
+      router.replace("/timetable");
+      return;
+    }
+
+    const stored = localStorage.getItem("name");
+    if (stored) setUserName(stored);
+    setAuthChecked(true);
+    void load();
+  }, [load, router]);
+
+  // ── Derived values ─────────────────────────────────────────────────────────
+
+  const runningSessions = data?.sessions.filter((s) => s.status === "running") ?? [];
+  const activeTerm      = data?.sessions.find((s) => s.term?.isCurrent)?.term ?? null;
+  const latestPublished = data?.published[0] ?? null;
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+
+  // Render nothing while the role check runs (< 1 paint frame for local reads).
+  // This prevents admin data from flashing briefly to non-admin users.
+  if (!authChecked) return null;
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-[24px] font-bold text-[#2C3A4B]">
-          Welcome Back, {role === "ADMIN" ? "Administrator" : role === "FACULTY" ? "Teacher" : "Student"}!
-        </h1>
-        <p className="text-[13px] text-gray-400 mt-1">
-          {role === "ADMIN" 
-            ? "You have full access to manage courses, users, and trigger the timetable engine."
-            : role === "FACULTY"
-            ? "Here you can check your assigned classes, sections, and customized weekly timetable."
-            : "View your classes, timings, and classroom locations for the current semester."}
-        </p>
-      </div>
+    <div className="min-h-screen bg-[#F8FAFF] p-5 md:p-6 lg:p-8">
+      <div className="max-w-7xl mx-auto space-y-6">
 
-      {/* Stats Cards - Sirf ADMIN ya FACULTY ko dikhana chahein toh check laga sakte hain */}
-      {role === "ADMIN" && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 animate-fade-in">
-          {stats.map((stat, i) => {
-            const Icon = stat.icon;
-            return (
-              <div key={i} className="bg-white p-6 rounded-2xl border border-gray-100 shadow-[0_10px_30px_rgba(0,0,0,0.02)] flex items-center justify-between">
-                <div>
-                  <p className="text-[13px] font-bold text-gray-400 uppercase tracking-wider">{stat.title}</p>
-                  <h3 className="text-3xl font-extrabold text-gray-800 mt-2">{stat.count}</h3>
-                </div>
-                <div className={`w-12 h-12 rounded-xl ${stat.color} text-white flex items-center justify-center shadow-lg shadow-gray-100`}>
-                  <Icon size={22} />
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+        {/* Welcome greeting, live scheduler badge, active term, latest published */}
+        <DashboardOverviewHeader
+          userName={userName}
+          loading={loading}
+          runningSessions={runningSessions}
+          activeTerm={activeTerm}
+          latestPublished={latestPublished}
+        />
 
-      {/* General Card */}
-      <div className="bg-white p-8 rounded-2xl border border-gray-100 shadow-[0_10px_30px_rgba(0,0,0,0.02)]">
-        <h3 className="text-[16px] font-bold text-gray-800 mb-2">System Notice</h3>
-        <p className="text-[13px] text-gray-400">
-          {role === "ADMIN" 
-            ? "Ensure all room capacities and course preferences are updated before clicking 'Generate Timetable'."
-            : "If there's a clash in your dynamic schedule, please contact the administrator room immediately."}
-        </p>
+        {/* KPI summary grid */}
+        <DashboardKpiGrid data={data} loading={loading} />
+
+        {/* Live scheduler status */}
+        <DashboardSchedulerStatus
+          sessions={data?.sessions ?? []}
+          loading={loading}
+        />
+
+        {/* Recent activity + quick actions */}
+        <DashboardActivityAndActions
+          recentActivity={data?.recentActivity ?? []}
+          loading={loading}
+        />
+
+        {/* Global error — only when fetchDashboardData itself throws */}
+        {!loading && loadError && (
+          <div className="flex items-start gap-2.5 p-3.5 rounded-xl
+                          bg-amber-50 border border-amber-100">
+            <AlertCircle size={15} className="text-amber-500 shrink-0 mt-0.5" />
+            <p className="text-[12px] text-amber-700">
+              Dashboard data could not be loaded. Check your connection or
+              contact your system administrator.
+            </p>
+          </div>
+        )}
+
       </div>
     </div>
   );

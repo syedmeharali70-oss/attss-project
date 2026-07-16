@@ -40,6 +40,7 @@ import { prisma }                    from '@/lib/prisma';
 import { Prisma }                    from '@prisma/client';
 import { editTimetableEntrySchema,
          formatZodErrors }           from '@/lib/validation';
+import { writeAuditLog }             from '@/lib/auditService';
 
 // ── isPrismaKnownError — local helper, same pattern as publish route ──────────
 function isPrismaKnownError(err: unknown): err is { code: string; meta?: unknown } {
@@ -113,7 +114,7 @@ export async function PATCH(
         entryType:  true,
         isOverride: true,
         isManuallyEdited: true,
-        session: { select: { status: true } },
+        session: { select: { status: true, termId: true } },
       },
     });
 
@@ -268,7 +269,7 @@ export async function PATCH(
       if (newSlotId    !== undefined) changeSummaryObj.slot    = { previous: entry.slotId,    new: newSlotId };
       const changeSummary = Object.keys(changeSummaryObj).length > 0 ? changeSummaryObj : null;
 
-      await tx.manualEditHistory.create({
+      const historyRow = await tx.manualEditHistory.create({
         data: {
           entryId,
           editedBy:  userId,
@@ -285,6 +286,7 @@ export async function PATCH(
 
           changeSummary: changeSummary ?? Prisma.DbNull,
         },
+        select: { editId: true },
       });
 
       // Clear stale constraint violations for this entry.
@@ -295,12 +297,24 @@ export async function PATCH(
         where: { entryId },
       });
 
-      return updatedEntry;
+      return { updatedEntry, editId: historyRow.editId, changeSummary };
+    });
+
+    // Best-effort audit write — runs after the primary transaction commits.
+    await writeAuditLog({
+      entityType:  'timetable_entry',
+      entityId:    entryId,
+      action:      'manual_edit',
+      performedBy: userId,
+      termId:      entry.session.termId,
+      sessionId:   entry.sessionId,
+      oldValue:    updated.changeSummary,
+      metadata:    { manualEditHistoryId: updated.editId },
     });
 
     return NextResponse.json({
       success: true,
-      data:    updated,
+      data:    updated.updatedEntry,
     });
 
   } catch (err: unknown) {

@@ -41,6 +41,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
+import { writeAuditLog }             from '@/lib/auditService';
 import { publishBodySchema, formatZodErrors } from '@/lib/validation';
 
 // ── Prisma error type guard ───────────────────────────────────────────────────
@@ -228,6 +229,17 @@ export async function POST(
         published:     publishedRecord,
         archivedCount: liveViolations.length,
       };
+    });
+
+    // Best-effort audit write — after the primary transaction commits.
+    await writeAuditLog({
+      entityType:  'published_timetable',
+      entityId:    published.publishId,
+      action:      'publish',
+      performedBy: userId,
+      termId:      published.termId,
+      sessionId:   published.sessionId,
+      metadata:    { sessionId: published.sessionId, termId: published.termId },
     });
 
     return NextResponse.json({
