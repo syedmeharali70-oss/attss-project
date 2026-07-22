@@ -8,7 +8,9 @@ import CloneSessionModal, {
 } from "@/app/(dashboard)/scheduling-sessions/CloneSessionModal";
 import {
   BrainCircuit, Plus, Trash2, Edit, AlertCircle, RotateCcw, Copy, CheckCircle2,
+  Play, Loader2,
 } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -70,27 +72,15 @@ export default function SchedulingSessionsPage() {
   const [cloneTarget,     setCloneTarget]     = useState<SchedulingSession | null>(null);
   const [cloneSuccess,    setCloneSuccess]    = useState<CloneResult | null>(null);
 
-  const getAuthToken = () => {
-    if (typeof window === "undefined") return "";
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    return match ? match[2] : "";
-  };
-
-  const getAuthHeaders = useCallback(() => {
-    const token = getAuthToken();
-    const role  = localStorage.getItem("role") || "ADMIN";
-    return {
-      "Content-Type": "application/json",
-      Authorization:  `Bearer ${token}`,
-      "x-user-role":  role,
-    };
-  }, []);
+  // Run state — tracks which session is currently being submitted to the GA
+  const [runningSessionId, setRunningSessionId] = useState<number | null>(null);
+  const [runError,         setRunError]         = useState<{ id: number; message: string } | null>(null);
 
   const fetchSessions = useCallback(async () => {
     setLoading(true);
     setFetchError(null);
     try {
-      const res    = await fetch("/api/scheduling-sessions", { headers: getAuthHeaders() });
+      const res    = await apiFetch("/api/scheduling-sessions");
       const result = await res.json();
       if (result.success && Array.isArray(result.data)) {
         setSessions(result.data);
@@ -105,7 +95,7 @@ export default function SchedulingSessionsPage() {
     } finally {
       setLoading(false);
     }
-  }, [getAuthHeaders]);
+  }, []);
 
   useEffect(() => { fetchSessions(); }, [fetchSessions]);
 
@@ -115,9 +105,9 @@ export default function SchedulingSessionsPage() {
       "This will clear all generator metadata and return the session to pending. This cannot be undone."
     )) return;
     try {
-      const res    = await fetch(`/api/scheduling-sessions?id=${session.sessionId}`, {
+      const res    = await apiFetch(`/api/scheduling-sessions?id=${session.sessionId}`, {
         method:  "PUT",
-        headers: getAuthHeaders(),
+        headers: { "Content-Type": "application/json" },
         body:    JSON.stringify({ status: "pending" }),
       });
       const result = await res.json();
@@ -131,9 +121,8 @@ export default function SchedulingSessionsPage() {
       "Delete this scheduling session? Associated pre-generation assignments will also be removed. This cannot be undone."
     )) return;
     try {
-      const res    = await fetch(`/api/scheduling-sessions?id=${sessionId}`, {
-        method:  "DELETE",
-        headers: { Authorization: `Bearer ${getAuthToken()}`, "x-user-role": localStorage.getItem("role") || "ADMIN" },
+      const res    = await apiFetch(`/api/scheduling-sessions?id=${sessionId}`, {
+        method: "DELETE",
       });
       const result = await res.json();
       if (res.ok && result.success) { fetchSessions(); }
@@ -147,6 +136,36 @@ export default function SchedulingSessionsPage() {
     // Refresh to show any status changes (none expected, but keeps data fresh)
     fetchSessions();
   }, [fetchSessions]);
+
+  const handleRun = async (s: SchedulingSession) => {
+    setRunningSessionId(s.sessionId);
+    setRunError(null);
+    try {
+      const res    = await apiFetch(
+        `/api/scheduling-sessions/${s.sessionId}/run`,
+        { method: "POST" },
+      );
+      const result = await res.json();
+      if (res.ok && result.success) {
+        // Refresh list — session will now show "completed" status with results
+        await fetchSessions();
+      } else {
+        setRunError({
+          id:      s.sessionId,
+          message: result.message ?? "Scheduler run failed.",
+        });
+        // Refresh anyway — status may have been set to "failed" by the server
+        await fetchSessions();
+      }
+    } catch {
+      setRunError({
+        id:      s.sessionId,
+        message: "Network error — the scheduler may still be running. Refresh to check status.",
+      });
+    } finally {
+      setRunningSessionId(null);
+    }
+  };
 
   // Convert sessions to the shape CloneSessionModal expects
   const sessionOptions: SessionOption[] = sessions.map((s) => ({
@@ -233,7 +252,8 @@ export default function SchedulingSessionsPage() {
               </thead>
               <tbody className="divide-y divide-gray-50 text-[13px] font-semibold text-gray-700">
                 {sessions.map((s) => (
-                  <tr key={s.sessionId} className="hover:bg-gray-50/60 transition-colors group">
+                  <React.Fragment key={s.sessionId}>
+                  <tr className="hover:bg-gray-50/60 transition-colors group">
 
                     {/* Session ID + creator */}
                     <td className="py-3.5 px-4">
@@ -294,6 +314,20 @@ export default function SchedulingSessionsPage() {
 
                     {/* Actions */}
                     <td className="py-3.5 px-4 text-right space-x-1">
+                      {/* Run: only pending sessions can be run */}
+                      {s.status === "pending" && (
+                        <button
+                          onClick={() => handleRun(s)}
+                          disabled={runningSessionId === s.sessionId}
+                          className="p-1.5 rounded-lg text-gray-400 hover:bg-emerald-50 hover:text-emerald-600 opacity-0 group-hover:opacity-100 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                          title="Run scheduler"
+                        >
+                          {runningSessionId === s.sessionId
+                            ? <Loader2 size={15} className="animate-spin" />
+                            : <Play size={15} />}
+                        </button>
+                      )}
+
                       {/* Edit: only pending sessions can change algorithm */}
                       {s.status === "pending" && (
                         <button
@@ -339,6 +373,18 @@ export default function SchedulingSessionsPage() {
                       )}
                     </td>
                   </tr>
+                  {/* Inline run error — shown below the row when the GA run fails */}
+                  {runError?.id === s.sessionId && (
+                    <tr>
+                      <td colSpan={7} className="px-4 pt-0 pb-3">
+                        <div className="flex items-start gap-2 p-2.5 rounded-lg bg-red-50 border border-red-100">
+                          <AlertCircle size={13} className="text-red-500 shrink-0 mt-0.5" />
+                          <span className="text-[11px] text-red-600 font-medium">{runError.message}</span>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </React.Fragment>
                 ))}
               </tbody>
             </table>
@@ -365,7 +411,6 @@ export default function SchedulingSessionsPage() {
           allSessions={sessionOptions}
           onClose={() => setCloneTarget(null)}
           onSuccess={handleCloneSuccess}
-          getAuthHeaders={getAuthHeaders}
         />
       )}
     </div>

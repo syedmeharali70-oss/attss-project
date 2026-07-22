@@ -11,11 +11,11 @@
 
 import React, { useState, useRef } from "react";
 import { BookmarkPlus, X, AlertCircle } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 export interface SaveVersionModalProps {
   termId:         number;
   entryCount:     number;
-  getAuthHeaders: () => Record<string, string>;
   onClose:        () => void;
   onSuccess:      (versionNumber: number, label: string) => void;
 }
@@ -23,7 +23,6 @@ export interface SaveVersionModalProps {
 export default function SaveVersionModal({
   termId,
   entryCount,
-  getAuthHeaders,
   onClose,
   onSuccess,
 }: SaveVersionModalProps) {
@@ -43,9 +42,9 @@ export default function SaveVersionModal({
     setError(null);
 
     try {
-      const res = await fetch("/api/timetable-versions", {
+      const res = await apiFetch("/api/timetable-versions", {
         method:  "POST",
-        headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json" },
         body:    JSON.stringify({
           termId,
           label:       trimmedLabel,

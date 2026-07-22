@@ -45,6 +45,7 @@ import AuditLogFilters, {
 import AuditLogTable, {
   type AuditLogRow,
 } from "@/components/audit-log/AuditLogTable";
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── Datetime conversion helpers ───────────────────────────────────────────────
 
@@ -125,22 +126,6 @@ function isFiltersActive(f: AuditFilters): boolean {
   return Object.values(f).some((v) => v !== "");
 }
 
-// ── Auth helper ───────────────────────────────────────────────────────────────
-
-// Defined outside the component because it reads from browser globals on each
-// call (no stale closure risk) and is not passed as a prop to child components.
-function getAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-  const token = match ? match[2] : "";
-  const role  = localStorage.getItem("role") || "ADMIN";
-  return {
-    "Content-Type": "application/json",
-    Authorization:  `Bearer ${token}`,
-    "x-user-role":  role,
-  };
-}
-
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const PAGE_SIZE = 50;
@@ -195,9 +180,7 @@ export default function AuditLogPage() {
       params.set("pageSize", String(PAGE_SIZE));
 
       try {
-        const res  = await fetch(`/api/audit-log?${params.toString()}`, {
-          headers: getAuthHeaders(),
-        });
+        const res  = await apiFetch(`/api/audit-log?${params.toString()}`);
         const json = await res.json() as Record<string, unknown>;
 
         if (!json.success) {

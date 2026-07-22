@@ -21,6 +21,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { formatFitnessNullable } from "@/lib/formatFitness";
+import { apiFetch }              from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -59,25 +60,11 @@ export default function PublishedTimetablesPage() {
   const [loading,    setLoading]    = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    if (typeof window === "undefined") return {};
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    const token = match ? match[2] : "";
-    const role  = localStorage.getItem("role") || "ADMIN";
-    return {
-      "Content-Type": "application/json",
-      Authorization:  `Bearer ${token}`,
-      "x-user-role":  role,
-    };
-  }, []);
-
   const fetchRecords = useCallback(async () => {
     setLoading(true);
     setFetchError(null);
     try {
-      const res  = await fetch("/api/published-timetables", {
-        headers: getAuthHeaders(),
-      });
+      const res  = await apiFetch("/api/published-timetables");
       const data = await res.json();
 
       if (!res.ok || !data.success) {
@@ -90,7 +77,7 @@ export default function PublishedTimetablesPage() {
     } finally {
       setLoading(false);
     }
-  }, [getAuthHeaders]);
+  }, []);
 
   useEffect(() => { fetchRecords(); }, [fetchRecords]);
 

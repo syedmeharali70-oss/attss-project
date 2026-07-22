@@ -15,6 +15,7 @@
 
 import React, { useEffect, useState, useCallback } from "react";
 import { X, History, CheckCircle2, AlertCircle, Loader2, RotateCcw, GitCompare, BookmarkPlus } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 import RestoreDialog, { type VersionRef } from "./RestoreDialog";
 import DiffPanel from "./DiffPanel";
 
@@ -32,7 +33,6 @@ interface VersionRow {
 export interface VersionHistoryPanelProps {
   termId:              number;
   currentVersionId?:   number | null;  // active version to use as default compare target
-  getAuthHeaders:      () => Record<string, string>;
   onClose:             () => void;
   onRestoreSuccess:    () => void;      // parent refreshes entries + badge
 }
@@ -47,7 +47,6 @@ function formatDate(iso: string): string {
 export default function VersionHistoryPanel({
   termId,
   currentVersionId,
-  getAuthHeaders,
   onClose,
   onRestoreSuccess,
 }: VersionHistoryPanelProps) {
@@ -61,7 +60,7 @@ export default function VersionHistoryPanel({
   const load = useCallback(() => {
     setLoading(true);
     setError(null);
-    fetch(`/api/timetable-versions?termId=${termId}`, { headers: getAuthHeaders() })
+    apiFetch(`/api/timetable-versions?termId=${termId}`)
       .then((r) => r.json())
       .then((json) => {
         if (!json.success) { setError(json.message ?? "Failed to load versions."); return; }
@@ -70,7 +69,7 @@ export default function VersionHistoryPanel({
       })
       .catch(() => setError("Network error. Please try again."))
       .finally(() => setLoading(false));
-  }, [termId, getAuthHeaders]);
+  }, [termId]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -226,7 +225,6 @@ export default function VersionHistoryPanel({
       {restoreTarget && (
         <RestoreDialog
           version={restoreTarget}
-          getAuthHeaders={getAuthHeaders}
           onClose={() => setRestoreTarget(null)}
           onSuccess={handleRestoreSuccess}
         />
@@ -237,7 +235,6 @@ export default function VersionHistoryPanel({
         <DiffPanel
           versionIdA={diffVersionIds[0]}
           versionIdB={diffVersionIds[1]}
-          getAuthHeaders={getAuthHeaders}
           onClose={() => setDiffVersionIds(null)}
         />
       )}

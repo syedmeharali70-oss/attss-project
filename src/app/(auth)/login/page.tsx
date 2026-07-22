@@ -1,47 +1,77 @@
 "use client";
 
-import { useState, useLayoutEffect } from "react"; // ⚠️ useLayoutEffect lagaya hai fast check ke liye
+import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { ShieldAlert } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
+import { getHomeRoute } from "@/lib/auth/homeRoutes";
 
 export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
   const router = useRouter();
 
-  // 🛡️ BACK BUTTON ANCHOR: Agar user dashboard se back daba kar yahan aaye, toh foran wapas bhejo
-  useLayoutEffect(() => {
-    const token = localStorage.getItem("token");
-    if (token) {
-      router.replace("/dashboard");
-    }
+  // If the user already has a valid HttpOnly session cookie,
+  // redirect them directly to their role-specific dashboard.
+  useEffect(() => {
+    let cancelled = false;
+
+    apiFetch("/api/auth/me")
+      .then((res) => {
+        if (cancelled) return null;
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((data: { user: { role: string } } | null) => {
+        if (cancelled || !data) return;
+        router.replace(getHomeRoute(data.user.role));
+      })
+      .catch(() => {
+        // Not logged in — remain on login page.
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+
     setLoading(true);
     setError("");
 
     try {
-      const res = await fetch("/api/auth/login", {
+      const res = await apiFetch("/api/auth/login", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email,
+          password,
+        }),
       });
 
       const data = await res.json();
 
       if (res.ok) {
-        localStorage.setItem("token", data.token);
+        // Store only display information.
+        // Authentication is now handled entirely by the HttpOnly cookie.
         localStorage.setItem("role", data.user.role);
-        document.cookie = `token=${data.token}; path=/; max-age=86400; SameSite=Strict`;
-        router.push("/dashboard");
+
+        if (data.user.name) {
+          localStorage.setItem("name", data.user.name);
+        }
+
+        router.push(getHomeRoute(data.user.role));
       } else {
         setError(data.message || "Invalid email or password");
       }
-    } catch (err) {
+    } catch {
       setError("Something went wrong. Is the server running?");
     } finally {
       setLoading(false);
@@ -55,15 +85,26 @@ export default function LoginPage() {
           <div className="w-12 h-12 rounded-full bg-[#3B96FF] flex items-center justify-center text-white font-bold text-sm tracking-wider shadow-[0_4px_12px_rgba(59,150,255,0.2)]">
             AU
           </div>
+
           <div>
-            <h3 className="text-[15px] font-semibold text-gray-900 leading-tight">AUTTSS Portal</h3>
-            <p className="text-[13px] text-gray-400">University Scheduler</p>
+            <h3 className="text-[15px] font-semibold text-gray-900 leading-tight">
+              AUTTSS Portal
+            </h3>
+
+            <p className="text-[13px] text-gray-400">
+              University Scheduler
+            </p>
           </div>
         </div>
 
         <div className="mb-8">
-          <h2 className="text-[20px] font-bold text-[#2C3A4B] mb-2">Welcome Back</h2>
-          <p className="text-[13px] text-gray-400">Please enter your credentials to access the system.</p>
+          <h2 className="text-[20px] font-bold text-[#2C3A4B] mb-2">
+            Welcome Back
+          </h2>
+
+          <p className="text-[13px] text-gray-400">
+            Please enter your credentials to access the system.
+          </p>
         </div>
 
         {error && (
@@ -75,7 +116,10 @@ export default function LoginPage() {
 
         <form onSubmit={handleLogin} className="space-y-8">
           <div className="relative border-b border-gray-200 focus-within:border-[#3B96FF] transition-colors pb-1">
-            <label className="block text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">E-mail Address</label>
+            <label className="block text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">
+              E-mail Address
+            </label>
+
             <input
               type="email"
               required
@@ -87,7 +131,10 @@ export default function LoginPage() {
           </div>
 
           <div className="relative border-b border-gray-200 focus-within:border-[#3B96FF] transition-colors pb-1">
-            <label className="block text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">Password</label>
+            <label className="block text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-1">
+              Password
+            </label>
+
             <input
               type="password"
               required

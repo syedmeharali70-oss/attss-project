@@ -36,24 +36,7 @@ import type {
   DashboardData,
 } from "@/lib/dashboard/types";
 
-// ── Auth helper ───────────────────────────────────────────────────────────────
-
-/**
- * Returns the auth headers expected by every AUTTSS API route.
- * Reads the JWT cookie and role from localStorage — safe to call
- * only inside useEffect or event handlers (never during SSR).
- */
-export function getDashboardAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-  const token  = match ? match[2] : "";
-  const role   = localStorage.getItem("role") || "ADMIN";
-  return {
-    "Content-Type": "application/json",
-    Authorization:  `Bearer ${token}`,
-    "x-user-role":  role,
-  };
-}
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── Internal parse helpers ────────────────────────────────────────────────────
 
@@ -117,9 +100,7 @@ async function parseAuditItems(
  * parallel round-trip. Each slot is independently fault-tolerant:
  * a failure in one endpoint never prevents the rest from rendering.
  */
-export async function fetchDashboardData(
-  headers: Record<string, string>,
-): Promise<DashboardData> {
+export async function fetchDashboardData(): Promise<DashboardData> {
   const [
     coursesRes,
     facultyRes,
@@ -129,13 +110,13 @@ export async function fetchDashboardData(
     publishedRes,
     auditRes,
   ] = await Promise.allSettled([
-    fetch("/api/courses",              { headers }),
-    fetch("/api/faculty",              { headers }),
-    fetch("/api/rooms",                { headers }),
-    fetch("/api/sections",             { headers }),
-    fetch("/api/scheduling-sessions",  { headers }),
-    fetch("/api/published-timetables", { headers }),
-    fetch("/api/audit-log?pageSize=5", { headers }),
+    apiFetch("/api/courses"),
+    apiFetch("/api/faculty"),
+    apiFetch("/api/rooms"),
+    apiFetch("/api/sections"),
+    apiFetch("/api/scheduling-sessions"),
+    apiFetch("/api/published-timetables"),
+    apiFetch("/api/audit-log?pageSize=5"),
   ]);
 
   const [

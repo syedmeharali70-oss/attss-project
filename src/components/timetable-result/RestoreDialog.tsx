@@ -15,6 +15,7 @@
 
 import React, { useState, useRef } from "react";
 import { RotateCcw, X, AlertCircle, AlertTriangle } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 export interface VersionRef {
   versionId:     number;
@@ -31,14 +32,12 @@ interface ConflictEntry {
 
 export interface RestoreDialogProps {
   version:        VersionRef;
-  getAuthHeaders: () => Record<string, string>;
   onClose:        () => void;
   onSuccess:      () => void;
 }
 
 export default function RestoreDialog({
   version,
-  getAuthHeaders,
   onClose,
   onSuccess,
 }: RestoreDialogProps) {
@@ -56,11 +55,11 @@ export default function RestoreDialog({
     setConflicts(null);
 
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/timetable-versions/${version.versionId}/rollback`,
         {
           method:  "POST",
-          headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json" },
           body:    JSON.stringify({ reason: reason.trim() || null }),
         },
       );

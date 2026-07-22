@@ -39,6 +39,7 @@ import EditEntryModal,      { type FacultyOption, type RoomOption, type SlotOpti
 import SwapEntriesModal    from "@/components/timetable-result/SwapEntriesModal";
 import SaveVersionModal    from "@/components/timetable-result/SaveVersionModal";
 import VersionHistoryPanel from "@/components/timetable-result/VersionHistoryPanel";
+import { apiFetch }        from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -147,18 +148,6 @@ export default function TimetableResultPage() {
     setFilter(filterFromParams(searchParams));
   }, [searchParams]);
 
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    if (typeof window === "undefined") return {};
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    const token = match ? match[2] : "";
-    const role  = localStorage.getItem("role") || "ADMIN";
-    return {
-      "Content-Type": "application/json",
-      Authorization:  `Bearer ${token}`,
-      "x-user-role":  role,
-    };
-  }, []);
-
   // ── Fetch both APIs in parallel ───────────────────────────────────────────
   const fetchData = useCallback(async () => {
     if (isNaN(sessionId) || sessionId <= 0) {
@@ -171,10 +160,8 @@ export default function TimetableResultPage() {
     setFetchError(null);
 
     try {
-      const headers = getAuthHeaders();
-
       // ── Mandatory: timetable entries ─────────────────────────────────────
-      const entriesRes  = await fetch(`/api/timetable-entries?sessionId=${sessionId}`, { headers });
+      const entriesRes  = await apiFetch(`/api/timetable-entries?sessionId=${sessionId}`);
       const entriesData: ApiResponse = await entriesRes.json();
 
       if (!entriesRes.ok || !entriesData.success) {
@@ -189,7 +176,7 @@ export default function TimetableResultPage() {
       // A staging fetch failure must not prevent the timetable from rendering.
       // The data is observability-only; the ConvergenceChart reads stagingGenerations.
       try {
-        const stagingRes  = await fetch(`/api/timetable-staging?sessionId=${sessionId}`, { headers });
+        const stagingRes  = await apiFetch(`/api/timetable-staging?sessionId=${sessionId}`);
         const stagingData = await stagingRes.json();
         if (stagingRes.ok && stagingData.success && Array.isArray(stagingData.data?.generations)) {
           setStagingGenerations(stagingData.data.generations as StagingGeneration[]);
@@ -204,7 +191,7 @@ export default function TimetableResultPage() {
     } finally {
       setLoading(false);
     }
-  }, [sessionId, getAuthHeaders]);
+  }, [sessionId]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -213,7 +200,7 @@ export default function TimetableResultPage() {
     if (!session || session.status !== "published") return;
     const termId = session.term.termId;
     try {
-      const res  = await fetch(`/api/timetable-versions?termId=${termId}`, { headers: getAuthHeaders() });
+      const res  = await apiFetch(`/api/timetable-versions?termId=${termId}`);
       const json = await res.json();
       if (!json.success) return;
       setActiveVersionId(json.data.activeVersionId);
@@ -222,7 +209,7 @@ export default function TimetableResultPage() {
       );
       setActiveVersionNum(active?.versionNumber ?? null);
     } catch { /* non-fatal — badge stays empty */ }
-  }, [session, getAuthHeaders]);
+  }, [session]);
 
   useEffect(() => { void refreshActiveVersion(); }, [refreshActiveVersion]);
 
@@ -256,16 +243,16 @@ export default function TimetableResultPage() {
     ) return;
     try {
       const [fRes, rRes, sRes] = await Promise.all([
-        fetch("/api/faculty",   { headers: getAuthHeaders() }),
-        fetch("/api/rooms",    { headers: getAuthHeaders() }),
-        fetch("/api/time-slots", { headers: getAuthHeaders() }),
+        apiFetch("/api/faculty"),
+        apiFetch("/api/rooms"),
+        apiFetch("/api/time-slots"),
       ]);
       const [fData, rData, sData] = await Promise.all([fRes.json(), rRes.json(), sRes.json()]);
       if (fData.success) setFaculties(fData.data.map((f: { facultyId: number; fullName: string; employeeCode: string }) => ({ facultyId: f.facultyId, fullName: f.fullName, employeeCode: f.employeeCode })));
       if (rData.success) setRooms(rData.data.map((r: { roomId: number; roomNumber: string; building: { code: string } }) => ({ roomId: r.roomId, roomNumber: r.roomNumber, buildingCode: r.building.code })));
       if (sData.success) setSlots(sData.data.map((s: { slotId: number; dayOfWeek: string; startTime: string; endTime: string }) => ({ slotId: s.slotId, dayOfWeek: s.dayOfWeek, startTime: s.startTime, endTime: s.endTime })));
     } catch { /* non-fatal — user sees empty dropdowns */ }
-  }, [faculties.length, rooms.length, slots.length, getAuthHeaders]);
+  }, [faculties.length, rooms.length, slots.length]);
 
   const handleEditEntry = useCallback(async (entry: TimetableEntry) => {
     await ensureOptions();
@@ -445,7 +432,9 @@ export default function TimetableResultPage() {
                   <>
                     <p className="text-[13px] font-bold text-gray-500 mb-1">Not yet run</p>
                     <p className="text-[12px] text-gray-400">
-                      This session has not been run yet. Go to Scheduling Sessions to run it.
+                      This session has not been run yet. Use the{" "}
+                      <span className="font-semibold text-[#3B96FF]">Run</span> button (▶) on the
+                      Scheduling Sessions page to generate a timetable.
                     </p>
                   </>
                 )}
@@ -473,7 +462,6 @@ export default function TimetableResultPage() {
           session={session}
           onClose={() => setPublishDialogOpen(false)}
           onSuccess={handlePublishSuccess}
-          getAuthHeaders={getAuthHeaders}
         />
       )}
     </div>
@@ -487,7 +475,6 @@ export default function TimetableResultPage() {
           slots={slots}
           onClose={() => setEditTarget(null)}
           onSuccess={handleEditSuccess}
-          getAuthHeaders={getAuthHeaders}
         />
       )}
 
@@ -498,7 +485,6 @@ export default function TimetableResultPage() {
           entryB={swapEntryB}
           onClose={() => { setSwapEntryA(null); setSwapEntryB(null); }}
           onSuccess={handleSwapSuccess}
-          getAuthHeaders={getAuthHeaders}
         />
       )}
 
@@ -507,7 +493,6 @@ export default function TimetableResultPage() {
         <SaveVersionModal
           termId={session.term.termId}
           entryCount={entries.length}
-          getAuthHeaders={getAuthHeaders}
           onClose={() => setSaveVersionOpen(false)}
           onSuccess={() => { setSaveVersionOpen(false); void refreshActiveVersion(); }}
         />
@@ -518,7 +503,6 @@ export default function TimetableResultPage() {
         <VersionHistoryPanel
           termId={session.term.termId}
           currentVersionId={activeVersionId}
-          getAuthHeaders={getAuthHeaders}
           onClose={() => setVersionHistoryOpen(false)}
           onRestoreSuccess={() => {
             // Sequential: wait for timetable data before refreshing the badge.

@@ -47,6 +47,7 @@ import ViolationBreakdownChart, {
   type ViolationTypeRow,
 }                             from "@/components/analytics/ViolationBreakdownChart";
 import { isoToLocal, localToISO } from "@/lib/analyticsDateHelpers";
+import { apiFetch }                from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -72,20 +73,6 @@ interface Pagination {
   pageSize:   number;
   totalCount: number;
   totalPages: number;
-}
-
-// ── Auth ──────────────────────────────────────────────────────────────────────
-
-function getAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-  const token = match ? match[2] : "";
-  const role  = localStorage.getItem("role") || "ADMIN";
-  return {
-    "Content-Type": "application/json",
-    Authorization:  `Bearer ${token}`,
-    "x-user-role":  role,
-  };
 }
 
 // ── URL helpers ───────────────────────────────────────────────────────────────
@@ -204,9 +191,8 @@ export default function AnalyticsPage() {
     params.set("pageSize", String(PAGE_SIZE));
 
     try {
-      const res  = await fetch(`/api/analytics/sessions?${params}`, {
-        headers: getAuthHeaders(),
-        signal:  controller.signal,
+      const res  = await apiFetch(`/api/analytics/sessions?${params}`, {
+        signal: controller.signal,
       });
       const json = await res.json() as Record<string, unknown>;
 

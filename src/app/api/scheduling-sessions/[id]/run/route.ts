@@ -38,6 +38,11 @@ import { loadSchedulerData }         from '@/lib/scheduler/loader';
 import { runGA }                     from '@/lib/scheduler/engine';
 import { writeResults }              from '@/lib/scheduler/writer';
 import { SchedulerInputError }       from '@/lib/scheduler/types';
+import { createRateLimiter }         from '@/lib/rate-limiter-util';
+
+// ── GA run rate limiter ──────────────────────────────────────────────────────
+// Limits each admin user to 5 scheduler runs per 60 seconds.
+const checkRunRateLimit = createRateLimiter({ windowSecs: 60, maxRequests: 5 });
 
 export async function POST(
   request: NextRequest,
@@ -54,6 +59,15 @@ export async function POST(
       { status: 401 },
     );
   }
+
+  // ── Rate limit: 5 runs per 60 s per admin user ────────────────────────────
+  if (!checkRunRateLimit(`run:${userId}`)) {
+    return NextResponse.json(
+      { success: false, message: 'Too many scheduler runs. Please wait before trying again.' },
+      { status: 429 },
+    );
+  }
+
   // ── Parse session ID ───────────────────────────────────────────────────────
   const raw = parseInt(id, 10);
   if (isNaN(raw) || raw <= 0) {

@@ -37,24 +37,7 @@ export type RegisterResult =
   | { ok: true;  user: RegisteredUser }
   | { ok: false; message: string; fieldErrors: FieldError[] };
 
-// ── Auth helper ───────────────────────────────────────────────────────────────
-
-/**
- * Returns the auth headers expected by the register API route.
- * Reads the JWT from the cookie — call only in browser contexts
- * (useEffect / event handlers), never during SSR.
- */
-export function getRegisterAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-  const token  = match ? match[2] : "";
-  const role   = localStorage.getItem("role") || "ADMIN";
-  return {
-    "Content-Type": "application/json",
-    Authorization:  `Bearer ${token}`,
-    "x-user-role":  role,
-  };
-}
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── API call ──────────────────────────────────────────────────────────────────
 
@@ -69,12 +52,10 @@ export function getRegisterAuthHeaders(): Record<string, string> {
 export async function registerUser(
   payload: RegisterPayload,
 ): Promise<RegisterResult> {
-  const headers = getRegisterAuthHeaders();
-
   try {
-    const res  = await fetch("/api/auth/register", {
+    const res  = await apiFetch("/api/auth/register", {
       method:  "POST",
-      headers,
+      headers: { "Content-Type": "application/json" },
       body:    JSON.stringify(payload),
     });
 

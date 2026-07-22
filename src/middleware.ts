@@ -1,88 +1,126 @@
-import { NextResponse } from 'next/server';
-import type { NextRequest } from 'next/server';
-import { verifyToken } from './lib/auth';
+import { NextResponse }      from 'next/server';
+import type { NextRequest }  from 'next/server';
+import { verifyToken }       from './lib/auth';
+import { getHomeRoute }      from './lib/auth/homeRoutes';
 
-// Public API routes
-const publicRoutes = ['/api/auth/login', '/api/seed', '/api/test-db', '/api/auth/register'];
+// Routes that do not require authentication
+const publicRoutes = [
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/auth/register',
+  '/api/seed',
+  '/api/test-db',
+];
 
-// Role-based access map for APIs (Strict Uppercase Mapping)
+// Role-based access map for API routes.
+// Keys are matched by prefix using pathname.startsWith().
+// Values list the roles permitted to access that prefix.
 const routeAccess: Record<string, string[]> = {
-  '/api/admin': ['ADMIN'],
-  '/api/departments': ['ADMIN'],
-  '/api/programs':    ['ADMIN'],
-  '/api/curricula': ['ADMIN'],
-  '/api/courses': ['ADMIN'],
-  '/api/curriculum-courses': ['ADMIN'],
-  '/api/faculty': ['ADMIN', 'FACULTY'],
-  '/api/faculty-course-expertise': ['ADMIN'],
-  '/api/buildings': ['ADMIN'],
-  '/api/rooms': ['ADMIN'],
-  '/api/sections': ['ADMIN'],
-  '/api/course-session-rules': ['ADMIN'],
-  '/api/academic-terms': ['ADMIN'],
-  '/api/time-slots': ['ADMIN'],
-  '/api/faculty-availability': ['ADMIN'],
-  '/api/course-prerequisites': ['ADMIN'],
-  '/api/scheduling-sessions': ['ADMIN'],
-  '/api/soft-constraint-configs': ['ADMIN'],
-  '/api/section-course-assignments': ['ADMIN'],
-  '/api/timetable-result': ['ADMIN'],
-  '/api/timetable-entries': ['ADMIN'],
-  '/api/timetable-staging': ['ADMIN'],
-  '/api/constraint-violations': ['ADMIN'],
-  '/api/published-timetables':  ['ADMIN'],
-  '/api/export/session': ['ADMIN'],
-  '/api/export/timetable':  ['ADMIN', 'FACULTY'],
-  '/api/timetable-versions': ['ADMIN'],
-  '/api/audit-log': ['ADMIN'],
-  '/api/analytics': ['ADMIN'],
-  '/api/student': ['ADMIN', 'FACULTY', 'STUDENT'],
-  '/api/generate': ['ADMIN'],
-  '/api/timetable': ['ADMIN', 'FACULTY', 'STUDENT'],
+  '/api/admin':                  ['ADMIN'],
+  '/api/faculty':                ['ADMIN', 'FACULTY'],
+  '/api/student':                ['ADMIN', 'FACULTY', 'STUDENT'],
+  '/api/generate':               ['ADMIN'],
+  '/api/courses':                ['ADMIN'],
+  '/api/rooms':                  ['ADMIN'],
+  '/api/sections':               ['ADMIN'],
+  '/api/departments':            ['ADMIN'],
+  '/api/programs':               ['ADMIN'],
+  '/api/buildings':              ['ADMIN'],
+  '/api/curricula':              ['ADMIN'],
+  '/api/time-slots':             ['ADMIN'],
+  '/api/faculty-availability':   ['ADMIN', 'FACULTY'],
+  '/api/scheduling-sessions':    ['ADMIN'],
+  '/api/timetable':              ['ADMIN', 'FACULTY', 'STUDENT'],
+  '/api/timetable-entries':      ['ADMIN'],
+  '/api/timetable-staging':      ['ADMIN'],
+  '/api/constraint-violations':  ['ADMIN'],
+  '/api/published-timetables':   ['ADMIN', 'FACULTY', 'STUDENT'],
+  '/api/timetable-versions':     ['ADMIN'],
+  '/api/audit-log':              ['ADMIN'],
+  '/api/users':                  ['ADMIN'],
+  '/api/analytics':              ['ADMIN'],
+  '/api/export/session':         ['ADMIN'],
+  '/api/export/timetable':       ['ADMIN', 'FACULTY'],
 };
 
-// 🎯 STANDARD CHANGE: Function named exactly 'middleware' for Next.js engine detection
+// Page-level RBAC for role-specific dashboard areas.
+// Each entry defines which roles may access the given path prefix.
+// Roles NOT listed will be redirected to their own home route instead of
+// receiving a generic 403, keeping the UX smooth.
+const pageAccess: Record<string, string[]> = {
+  '/dashboard':         ['ADMIN'],
+  '/users':             ['ADMIN'],
+  '/reports':           ['ADMIN'],
+  '/faculty/dashboard': ['ADMIN', 'FACULTY'],
+  '/faculty/profile':       ['ADMIN', 'FACULTY'],
+  '/faculty/availability':   ['ADMIN', 'FACULTY'],
+  '/student/dashboard': ['ADMIN', 'STUDENT'],
+  '/student/profile':   ['ADMIN', 'STUDENT'],
+  '/student/courses':   ['ADMIN', 'STUDENT'],
+  '/timetable':         ['FACULTY', 'STUDENT'],
+};
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // ==========================================
-  // 🛡️ PART 1: FRONTEND PAGES PROTECTION (Jark / Back Button Fix)
-  // ==========================================
+  // ── Frontend page protection ─────────────────────────────────────────────
   const cookieToken = request.cookies.get('token')?.value;
 
-  // Check 1: Agar user logged in hai aur LOGIN page par wapas jaane ki koshish kare
+  // Redirect logged-in users away from the login page to their home route.
+  // Uses the centralized getHomeRoute helper so the destination is always
+  // derived from one source of truth.
   if (pathname === '/login' && cookieToken) {
-    return NextResponse.redirect(new URL('/dashboard', request.url));
+    const decoded = await verifyToken(cookieToken);
+    return NextResponse.redirect(
+      new URL(getHomeRoute(decoded?.role), request.url),
+    );
   }
 
-  // Check 2: Agar user logged in NAHI hai aur DASHBOARD pages access karne ki koshish kare
-  if (pathname.startsWith('/dashboard') && !cookieToken) {
-    return NextResponse.redirect(new URL('/login', request.url));
+  // Determine whether this path is a protected page area.
+  const matchedPagePrefix = Object.keys(pageAccess).find(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+
+  if (matchedPagePrefix) {
+    // Unauthenticated users go to login.
+    if (!cookieToken) {
+      return NextResponse.redirect(new URL('/login', request.url));
+    }
+
+    // Verify the JWT and extract the role.
+    const decoded  = await verifyToken(cookieToken);
+    const role     = decoded?.role?.toUpperCase() ?? '';
+    const allowed  = pageAccess[matchedPagePrefix];
+
+    // Non-matching role is redirected to their own home page, not a blank 403.
+    if (!decoded || !allowed.includes(role)) {
+      return NextResponse.redirect(
+        new URL(getHomeRoute(decoded?.role), request.url),
+      );
+    }
   }
 
-  // Frontend pages check se agar nikal gaya hai aur API nahi hai toh aage barhne do
+  // Non-API paths that are not page-access-controlled pass through.
   if (!pathname.startsWith('/api')) {
     return NextResponse.next();
   }
 
-  // ==========================================
-  // 🔒 PART 2: BACKEND API PROTECTION
-  // ==========================================
-  const isPublicRoute = publicRoutes.some(route => 
-    pathname === route || pathname.startsWith(`${route}/`)
+  // ── API protection ───────────────────────────────────────────────────────
+  const isPublicRoute = publicRoutes.some(
+    (route) => pathname === route || pathname.startsWith(`${route}/`),
   );
 
   if (isPublicRoute) {
     return NextResponse.next();
   }
 
-  const authHeader = request.headers.get('authorization');
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
+  // All authenticated requests use the HttpOnly cookie set by /api/auth/login.
+  const token = cookieToken ?? null;
 
   if (!token) {
     return NextResponse.json(
       { success: false, message: 'Authentication required' },
-      { status: 401 }
+      { status: 401 },
     );
   }
 
@@ -90,42 +128,55 @@ export async function middleware(request: NextRequest) {
   if (!decoded) {
     return NextResponse.json(
       { success: false, message: 'Invalid or expired token' },
-      { status: 401 }
+      { status: 401 },
     );
   }
 
-  const matchingRoute = Object.entries(routeAccess).find(([route]) => 
-    pathname.startsWith(route)
+  // Role-based access control for API routes.
+  const matchingRoute = Object.entries(routeAccess).find(([route]) =>
+    pathname.startsWith(route),
   );
 
-  const requiredRoles = matchingRoute?.[1];
+  if (matchingRoute) {
+    const [, allowedRoles] = matchingRoute;
+    const userRole = decoded.role.toUpperCase();
 
-  // 🎯 FIX: Added .toUpperCase() so it seamlessly cross-matches DB values with routeAccess
-  if (requiredRoles && !requiredRoles.includes(decoded.role.toUpperCase())) {
-    return NextResponse.json(
-      { success: false, message: `Access denied. ${decoded.role} not allowed here.` },
-      { status: 403 }
-    );
+    if (!allowedRoles.includes(userRole)) {
+      return NextResponse.json(
+        { success: false, message: 'Access denied. Insufficient permissions.' },
+        { status: 403 },
+      );
+    }
   }
 
+  // Inject user identity into request headers for downstream route handlers.
   const requestHeaders = new Headers(request.headers);
-  requestHeaders.set('x-user-id', decoded.userId.toString());
-  requestHeaders.set('x-user-role', decoded.role);
+  requestHeaders.set('x-user-id',   decoded.userId.toString());
+  requestHeaders.set('x-user-role', decoded.role.toUpperCase());
 
-  return NextResponse.next({
-    request: { headers: requestHeaders },
-  });
+  return NextResponse.next({ request: { headers: requestHeaders } });
 }
 
-// ==========================================
-// ⚙️ PART 3: CONFIG MATCHER
-// ==========================================
 export const config = {
   matcher: [
-    '/api/:path*',      
-    '/login',           
-    '/dashboard/:path*' 
+    '/api/(.*)',
+    // Admin dashboard
+    '/dashboard',
+    '/dashboard/(.*)',
+    '/users',
+    '/reports',
+    // Faculty area
+    '/faculty/dashboard',
+    '/faculty/dashboard/(.*)',
+    '/faculty/profile',
+    '/faculty/availability',
+    // Student area
+    '/student/dashboard',
+    '/student/dashboard/(.*)',
+    '/student/profile',
+    '/student/courses',
+    // Shared consumer timetable (FACULTY + STUDENT)
+    '/timetable',
+    '/timetable/(.*)',
   ],
 };
-
-console.log("MIDDLEWARE SECRET:", process.env.JWT_SECRET);  

@@ -20,6 +20,7 @@
 
 import React, { useRef, useState, useCallback } from "react";
 import { Copy, X, AlertCircle } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -41,7 +42,6 @@ interface CloneSessionModalProps {
   allSessions:     SessionOption[];   // all sessions — modal filters internally
   onClose:         () => void;
   onSuccess:       (result: CloneResult) => void;
-  getAuthHeaders:  () => Record<string, string>;
 }
 
 // ── Status badge colours — kept minimal, matches project convention ────────────
@@ -60,7 +60,6 @@ export default function CloneSessionModal({
   allSessions,
   onClose,
   onSuccess,
-  getAuthHeaders,
 }: CloneSessionModalProps) {
   // Available sources: exclude the target and any running sessions.
   // Running sessions are excluded because the server blocks them with 409;
@@ -90,9 +89,9 @@ export default function CloneSessionModal({
     setError(null);
 
     try {
-      const res = await fetch("/api/scheduling-sessions/clone", {
+      const res = await apiFetch("/api/scheduling-sessions/clone", {
         method:  "POST",
-        headers: getAuthHeaders(),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sourceSessionId,
           targetSessionId: targetSession.sessionId,
@@ -121,7 +120,6 @@ export default function CloneSessionModal({
     targetSession.sessionId,
     cloneAssignments,
     cloneConstraintConfigs,
-    getAuthHeaders,
     onSuccess,
   ]);
 

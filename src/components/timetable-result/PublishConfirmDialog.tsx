@@ -16,6 +16,7 @@
 
 import React, { useRef, useState } from "react";
 import { X, AlertTriangle, BookMarked } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 interface PublishDialogSession {
   sessionId:      number;
@@ -28,14 +29,12 @@ interface PublishConfirmDialogProps {
   session:    PublishDialogSession;
   onClose:    () => void;
   onSuccess:  (publishedAt: string) => void;
-  getAuthHeaders: () => Record<string, string>;
 }
 
 export default function PublishConfirmDialog({
   session,
   onClose,
   onSuccess,
-  getAuthHeaders,
 }: PublishConfirmDialogProps) {
   const [notes,       setNotes]       = useState("");
   const [submitting,  setSubmitting]  = useState(false);
@@ -53,11 +52,11 @@ export default function PublishConfirmDialog({
     setError(null);
 
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/scheduling-sessions/${session.sessionId}/publish`,
         {
           method:  "POST",
-          headers: getAuthHeaders(),
+          headers: { "Content-Type": "application/json" },
           body:    JSON.stringify({ notes: notes.trim() || null }),
         },
       );

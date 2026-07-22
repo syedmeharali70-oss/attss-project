@@ -13,6 +13,7 @@
 import { useState, useRef, useCallback } from "react";
 import { X, Pencil, AlertCircle } from "lucide-react";
 import type { TimetableEntry } from "./TimetableFilters";
+import { apiFetch }             from "@/lib/apiFetch";
 
 export interface FacultyOption { facultyId: number; fullName: string; employeeCode: string; }
 export interface RoomOption    { roomId: number; roomNumber: string; buildingCode: string; }
@@ -25,7 +26,6 @@ interface EditEntryModalProps {
   slots:          SlotOption[];
   onClose:        () => void;
   onSuccess:      (updated: TimetableEntry) => void;
-  getAuthHeaders: () => Record<string, string>;
 }
 
 export default function EditEntryModal({
@@ -35,7 +35,6 @@ export default function EditEntryModal({
   slots,
   onClose,
   onSuccess,
-  getAuthHeaders,
 }: EditEntryModalProps) {
   const [facultyId,   setFacultyId]   = useState<number>(entry.facultyId);
   const [roomId,      setRoomId]      = useState<number>(entry.roomId);
@@ -64,9 +63,9 @@ export default function EditEntryModal({
     if (editReason.trim())             body.editReason = editReason.trim();
 
     try {
-      const res  = await fetch(`/api/timetable-entries/${entry.entryId}`, {
+      const res  = await apiFetch(`/api/timetable-entries/${entry.entryId}`, {
         method:  "PATCH",
-        headers: getAuthHeaders(),
+        headers: { "Content-Type": "application/json" },
         body:    JSON.stringify(body),
       });
       const data = await res.json();
@@ -105,7 +104,7 @@ export default function EditEntryModal({
       lockRef.current = false;
     }
   }, [submitting, isDirty, facultyId, roomId, slotId, editReason,
-      entry, getAuthHeaders, onSuccess, faculties, rooms, slots]);
+      entry, onSuccess, faculties, rooms, slots]);
 
   return (
     <div className="fixed inset-0 bg-gray-900/30 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">

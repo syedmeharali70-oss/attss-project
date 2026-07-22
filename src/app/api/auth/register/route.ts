@@ -6,8 +6,11 @@ import { registerSchema, formatZodErrors } from '@/lib/validation';
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
   // ── Admin auth guard ────────────────────────────────────────────────────
-  const authHeader = request.headers.get('authorization');
-  const token      = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
+  // /api/auth/register is in publicRoutes so middleware does not run for it.
+  // Authentication is handled here directly by reading the HttpOnly cookie,
+  // matching the cookie-only pattern used across the rest of the application
+  // after the Phase 2 auth migration.
+  const token = request.cookies.get('token')?.value ?? null;
 
   if (!token) {
     return NextResponse.json(createErrorResponse('Authentication required.', 401), { status: 401 });
@@ -57,9 +60,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const hashedPassword = await hashPassword(password);
     const newUser = await prisma.user.create({
       data: {
-        name,                           // required — was missing from original
+        name,
         email,
-        passwordHash:  hashedPassword,  // correct Prisma field name
+        passwordHash:  hashedPassword,
         role:          role.toLowerCase() as 'admin' | 'faculty' | 'student',
         isActive:      true,
       },

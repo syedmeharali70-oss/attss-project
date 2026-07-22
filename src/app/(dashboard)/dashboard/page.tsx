@@ -20,9 +20,9 @@ import DashboardSchedulerStatus    from "@/components/dashboard/DashboardSchedul
 import DashboardActivityAndActions from "@/components/dashboard/DashboardActivityAndActions";
 import {
   fetchDashboardData,
-  getDashboardAuthHeaders,
 }                                  from "@/lib/dashboard/dashboardApi";
 import type { DashboardData }      from "@/lib/dashboard/types";
+import { getHomeRoute }            from "@/lib/auth/homeRoutes";
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
@@ -41,7 +41,7 @@ export default function DashboardOverviewPage() {
     setLoading(true);
     setLoadError(false);
     try {
-      const result = await fetchDashboardData(getDashboardAuthHeaders());
+      const result = await fetchDashboardData();
       setData(result);
     } catch {
       setLoadError(true);
@@ -52,11 +52,11 @@ export default function DashboardOverviewPage() {
 
   useEffect(() => {
     // Client-side RBAC guard — mirrors the middleware check.
-    // If a non-ADMIN somehow reaches this page (e.g. stale navigation cache),
-    // immediately redirect them rather than rendering admin data.
+    // Uses getHomeRoute so the redirect destination stays in sync with
+    // the centralized role→home mapping in src/lib/auth/homeRoutes.ts.
     const role = localStorage.getItem("role")?.toUpperCase();
     if (role !== "ADMIN") {
-      router.replace("/timetable");
+      router.replace(getHomeRoute(role));
       return;
     }
 

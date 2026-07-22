@@ -44,6 +44,7 @@ import ViolationSummaryTable, {
 import ViolationDetailTable, {
   type ViolationRow,
 } from "@/components/timetable-result/ViolationDetailTable";
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -126,19 +127,6 @@ export default function ViolationDiagnosticsPage() {
     setSeverity(searchParams.get("severity") ?? "");
   }, [searchParams]);
 
-  // ── Auth headers ──────────────────────────────────────────────────────────────
-  const getAuthHeaders = useCallback((): Record<string, string> => {
-    if (typeof window === "undefined") return {};
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    const token = match ? match[2] : "";
-    const role  = localStorage.getItem("role") || "ADMIN";
-    return {
-      "Content-Type": "application/json",
-      Authorization:  `Bearer ${token}`,
-      "x-user-role":  role,
-    };
-  }, []);
-
   // ── Fetch ─────────────────────────────────────────────────────────────────────
   const fetchData = useCallback(async () => {
     if (isNaN(sessionId) || sessionId <= 0) {
@@ -151,9 +139,8 @@ export default function ViolationDiagnosticsPage() {
     setFetchError(null);
 
     try {
-      const res  = await fetch(
+      const res  = await apiFetch(
         `/api/constraint-violations?sessionId=${sessionId}`,
-        { headers: getAuthHeaders() },
       );
       const data: ApiResponse = await res.json();
 
@@ -170,7 +157,7 @@ export default function ViolationDiagnosticsPage() {
     } finally {
       setLoading(false);
     }
-  }, [sessionId, getAuthHeaders]);
+  }, [sessionId]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 

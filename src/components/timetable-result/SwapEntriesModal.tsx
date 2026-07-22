@@ -15,6 +15,7 @@
 import { useState, useRef, useCallback } from "react";
 import { X, ArrowLeftRight, AlertCircle } from "lucide-react";
 import type { TimetableEntry } from "./TimetableFilters";
+import { apiFetch }             from "@/lib/apiFetch";
 
 type SwapField = "faculty" | "room" | "slot";
 
@@ -23,7 +24,6 @@ interface SwapEntriesModalProps {
   entryB:         TimetableEntry;
   onClose:        () => void;
   onSuccess:      (updatedA: TimetableEntry, updatedB: TimetableEntry) => void;
-  getAuthHeaders: () => Record<string, string>;
 }
 
 const SWAP_FIELD_LABELS: Record<SwapField, string> = {
@@ -37,7 +37,6 @@ export default function SwapEntriesModal({
   entryB,
   onClose,
   onSuccess,
-  getAuthHeaders,
 }: SwapEntriesModalProps) {
   const [swapField,  setSwapField]  = useState<SwapField>("slot");
   const [editReason, setEditReason] = useState("");
@@ -52,9 +51,9 @@ export default function SwapEntriesModal({
     setError(null);
 
     try {
-      const res  = await fetch("/api/timetable-entries/swap", {
+      const res  = await apiFetch("/api/timetable-entries/swap", {
         method:  "POST",
-        headers: getAuthHeaders(),
+        headers: { "Content-Type": "application/json" },
         body:    JSON.stringify({
           entryIdA:   entryA.entryId,
           entryIdB:   entryB.entryId,
@@ -128,7 +127,7 @@ export default function SwapEntriesModal({
       setSubmitting(false);
       lockRef.current = false;
     }
-  }, [submitting, swapField, editReason, entryA, entryB, getAuthHeaders, onSuccess]);
+  }, [submitting, swapField, editReason, entryA, entryB, onSuccess]);
 
   return (
     <div className="fixed inset-0 bg-gray-900/30 backdrop-blur-[2px] z-50 flex items-center justify-center p-4">

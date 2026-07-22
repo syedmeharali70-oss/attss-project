@@ -22,6 +22,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { TableProperties, AlertCircle, ChevronRight, CheckCircle2, BookMarked } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 interface SessionListItem {
   sessionId:      number;
@@ -62,25 +63,11 @@ export default function TimetableResultListPage() {
   const [loading,     setLoading]     = useState(true);
   const [fetchError,  setFetchError]  = useState<string | null>(null);
 
-  const getAuthHeaders = (): Record<string, string> => {
-    if (typeof window === "undefined") return {};
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    const token = match ? match[2] : "";
-    const role  = localStorage.getItem("role") || "ADMIN";
-    return {
-      "Content-Type": "application/json",
-      Authorization:  `Bearer ${token}`,
-      "x-user-role":  role,
-    };
-  };
-
   const fetchSessions = useCallback(async () => {
     setLoading(true);
     setFetchError(null);
     try {
-      const res    = await fetch("/api/scheduling-sessions", {
-        headers: getAuthHeaders(),
-      });
+      const res    = await apiFetch("/api/scheduling-sessions");
       const result = await res.json();
       if (result.success && Array.isArray(result.data)) {
         // Filter client-side to completed/published in case the API doesn't support multi-value status

@@ -16,6 +16,7 @@
 
 import React, { useEffect, useState } from "react";
 import { X, GitCompare, ArrowRight, AlertCircle, Loader2 } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 // ── Types mirroring the diffService response ──────────────────────────────────
 
@@ -67,7 +68,6 @@ interface DiffData {
 export interface DiffPanelProps {
   versionIdA:     number;
   versionIdB:     number;
-  getAuthHeaders: () => Record<string, string>;
   onClose:        () => void;
 }
 
@@ -135,7 +135,7 @@ function ChangedRow({ entry }: { entry: DiffChangedEntry }) {
 
 // ── Panel ─────────────────────────────────────────────────────────────────────
 
-export default function DiffPanel({ versionIdA, versionIdB, getAuthHeaders, onClose }: DiffPanelProps) {
+export default function DiffPanel({ versionIdA, versionIdB, onClose }: DiffPanelProps) {
   const [data,    setData]    = useState<DiffData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error,   setError]   = useState<string | null>(null);
@@ -145,9 +145,8 @@ export default function DiffPanel({ versionIdA, versionIdB, getAuthHeaders, onCl
     setLoading(true);
     setError(null);
 
-    fetch(
+    apiFetch(
       `/api/timetable-versions/${versionIdA}/diff?compareWith=${versionIdB}`,
-      { headers: getAuthHeaders() },
     )
       .then((r) => r.json())
       .then((json) => {
@@ -159,7 +158,7 @@ export default function DiffPanel({ versionIdA, versionIdB, getAuthHeaders, onCl
       .finally(() => { if (!cancelled) setLoading(false); });
 
     return () => { cancelled = true; };
-  }, [versionIdA, versionIdB, getAuthHeaders]);
+  }, [versionIdA, versionIdB]);
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">

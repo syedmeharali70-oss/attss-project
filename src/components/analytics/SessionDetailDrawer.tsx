@@ -46,6 +46,7 @@ import {
 import ConvergenceChart from "@/components/timetable-result/ConvergenceChart";
 import { formatDuration, formatDisplayDate } from "@/lib/analyticsDateHelpers";
 import type { AnalyticsSession }              from "@/components/analytics/SessionsTable";
+import { apiFetch }                            from "@/lib/apiFetch";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -78,20 +79,6 @@ interface Props {
 // ── Per-page cache (Map survives re-renders, cleared on full navigation) ──────
 
 const sessionCache = new Map<number, CacheEntry>();
-
-// ── Auth ──────────────────────────────────────────────────────────────────────
-
-function getAuthHeaders(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-  const token = match ? match[2] : "";
-  const role  = localStorage.getItem("role") || "ADMIN";
-  return {
-    "Content-Type": "application/json",
-    Authorization:  `Bearer ${token}`,
-    "x-user-role":  role,
-  };
-}
 
 // ── Status badge ──────────────────────────────────────────────────────────────
 
@@ -232,14 +219,12 @@ export default function SessionDetailDrawer({ session, onClose }: Props) {
     setLoadingGen(true);
     setLoadingDetail(true);
 
-    const headers = getAuthHeaders();
-
     const [stagingRes, detailRes] = await Promise.allSettled([
-      fetch(`/api/timetable-staging?sessionId=${s.sessionId}`, {
-        headers, signal: controller.signal,
+      apiFetch(`/api/timetable-staging?sessionId=${s.sessionId}`, {
+        signal: controller.signal,
       }),
-      fetch(`/api/analytics/sessions/${s.sessionId}/detail`, {
-        headers, signal: controller.signal,
+      apiFetch(`/api/analytics/sessions/${s.sessionId}/detail`, {
+        signal: controller.signal,
       }),
     ]);
 
