@@ -160,7 +160,7 @@ interface TimetableEntryRowProps {
 function TimetableEntryRow({ entry, canEdit, isSwapPending, onEdit, onSwap }: TimetableEntryRowProps) {
   const isOverride       = entry.isOverride;
   const isManuallyEdited = entry.isManuallyEdited;
-  const hasViolations    = entry.violations.length > 0;
+  const hasViolations    = (entry.violations?.length ?? 0) > 0;
 
   const rowBg = isSwapPending
     ? "bg-[#E6F2FF] border-l-2 border-l-[#3B96FF]"
@@ -218,7 +218,7 @@ function TimetableEntryRow({ entry, canEdit, isSwapPending, onEdit, onSwap }: Ti
               {hasViolations && (
                 <div className="absolute bottom-full left-0 mb-2 w-64 bg-gray-900 text-white text-[11px] rounded-xl p-3 shadow-lg opacity-0 group-hover/tip:opacity-100 transition-opacity pointer-events-none z-10">
                   <p className="font-bold mb-1.5 text-[10px] uppercase tracking-wider text-gray-400">Violations</p>
-                  {entry.violations.map((v) => (
+                  {entry.violations?.map((v) => (
                     <div key={v.violationId} className="flex items-start gap-1.5 mb-1 last:mb-0">
                       <span className={`inline-block text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 mt-0.5 ${SEVERITY_COLORS[v.severity] ?? ""}`}>
                         {v.severity}

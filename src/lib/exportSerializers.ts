@@ -342,15 +342,34 @@ const PAGE_HEIGHT   = 595.28;
 const MARGIN        = 36;
 const USABLE_WIDTH  = PAGE_WIDTH - MARGIN * 2;
 
-// PDF table columns. 'timeRange' is a virtual key that renders startTime–endTime.
-const PDF_COLS: Array<{ label: string; width: number; key: keyof FlatEntry | 'timeRange' }> = [
-  { label: 'Day',     width: 62,  key: 'dayOfWeek'      },
-  { label: 'Time',    width: 88,  key: 'timeRange'       },
-  { label: 'Section', width: 58,  key: 'sectionLabel'    },
-  { label: 'Course',  width: 108, key: 'courseCode'      },
-  { label: 'Faculty', width: 138, key: 'facultyFullName' },
-  { label: 'Room',    width: 58,  key: 'roomNumber'      },
-  { label: 'Type',    width: 58,  key: 'entryType'       },
+// PDF table columns. 'timeRange' and 'courseCodeAndName' are virtual keys —
+// timeRange renders startTime–endTime; courseCodeAndName renders
+// "CODE — Name" from two separate FlatEntry fields.
+type PdfCol = { label: string; width: number; key: keyof FlatEntry | 'timeRange' | 'courseCodeAndName' };
+
+// Full column set — used for the admin/multi-faculty PDF export, where the
+// Faculty column is genuinely needed (a single PDF can cover many faculty).
+const PDF_COLS_FULL: PdfCol[] = [
+  { label: 'Day',     width: 62,  key: 'dayOfWeek'          },
+  { label: 'Time',    width: 88,  key: 'timeRange'           },
+  { label: 'Section', width: 58,  key: 'sectionLabel'        },
+  { label: 'Course',  width: 200, key: 'courseCodeAndName'   },
+  { label: 'Faculty', width: 110, key: 'facultyFullName'     },
+  { label: 'Room',    width: 58,  key: 'roomNumber'          },
+  { label: 'Type',    width: 58,  key: 'entryType'           },
+];
+
+// Single-faculty column set — used when the whole PDF already covers exactly
+// one faculty member (their name is in the subtitle instead). Faculty column
+// dropped as redundant; the freed width goes to Course, which now needs more
+// room to fit "CODE — Name" instead of just the code.
+const PDF_COLS_FACULTY_ONLY: PdfCol[] = [
+  { label: 'Day',     width: 62,  key: 'dayOfWeek'          },
+  { label: 'Time',    width: 88,  key: 'timeRange'           },
+  { label: 'Section', width: 58,  key: 'sectionLabel'        },
+  { label: 'Course',  width: 320, key: 'courseCodeAndName'   },
+  { label: 'Room',    width: 58,  key: 'roomNumber'          },
+  { label: 'Type',    width: 58,  key: 'entryType'           },
 ];
 
 const ROW_HEIGHT    = 18;
@@ -416,10 +435,10 @@ function drawPdfTitle(
  * Draws the table column headers.
  * Returns the y position after the header row.
  */
-function drawPdfTableHeader(doc: InstanceType<typeof PDFDocument>, y: number): number {
+function drawPdfTableHeader(doc: InstanceType<typeof PDFDocument>, cols: PdfCol[], y: number): number {
   doc.fontSize(FONT_SIZE_HDR).font('DejaVu');
   let x = MARGIN;
-  for (const col of PDF_COLS) {
+  for (const col of cols) {
     doc.rect(x, y, col.width, HEADER_HEIGHT).fillAndStroke('#D9E1F2', '#AAAAAA');
     doc.fillColor('#000000').text(col.label, x + CELL_PAD, y + 5, { width: col.width - CELL_PAD * 2, lineBreak: false });
     x += col.width;
@@ -433,6 +452,7 @@ function drawPdfTableHeader(doc: InstanceType<typeof PDFDocument>, y: number): n
  */
 function drawPdfRow(
   doc:    InstanceType<typeof PDFDocument>,
+  cols:   PdfCol[],
   entry:  FlatEntry,
   y:      number,
   shaded: boolean,
@@ -441,10 +461,11 @@ function drawPdfRow(
   doc.fontSize(FONT_SIZE_ROW).font('DejaVu');
 
   let x = MARGIN;
-  for (const col of PDF_COLS) {
-    const rawValue = col.key === 'timeRange'
-      ? `${entry.startTime}\u2013${entry.endTime}`
-      : String(entry[col.key as keyof FlatEntry] ?? '');
+  for (const col of cols) {
+    const rawValue =
+      col.key === 'timeRange'         ? `${entry.startTime}\u2013${entry.endTime}` :
+      col.key === 'courseCodeAndName' ? `${entry.courseCode} \u2014 ${entry.courseName}` :
+      String(entry[col.key as keyof FlatEntry] ?? '');
 
     const cellWidth = col.width - CELL_PAD * 2;
     const display   = fitText(doc, rawValue, cellWidth);
@@ -463,10 +484,13 @@ function drawPdfRow(
  * Returns a Buffer containing the complete PDF.
  */
 export function buildPdf(
-  entries:  FlatEntry[],
-  title:    string,
-  subtitle: string,
+  entries:              FlatEntry[],
+  title:                string,
+  subtitle:             string,
+  includeFacultyColumn: boolean = true,
 ): Promise<Buffer> {
+  const cols = includeFacultyColumn ? PDF_COLS_FULL : PDF_COLS_FACULTY_ONLY;
+
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
       size:          [PAGE_WIDTH, PAGE_HEIGHT],
@@ -474,9 +498,35 @@ export function buildPdf(
       margins:       { top: MARGIN, bottom: MARGIN, left: MARGIN, right: MARGIN },
       autoFirstPage: true,
       bufferPages:   true,
+      // PDFKit's constructor otherwise eagerly loads a default standard font
+      // (Helvetica) immediately on construction, reading its own bundled
+      // node_modules/pdfkit/js/data/Helvetica.afm — a file that isn't
+      // reliably resolvable in this deployment (see the ENOENT this fixes).
+      // font: null disables that eager load. Safe here because every
+      // drawing helper below (drawPdfTitle, drawPdfTableHeader, drawPdfRow,
+      // drawFooter) already calls .font('DejaVu') explicitly before any
+      // .text() call — nothing in this file ever depended on PDFKit's
+      // automatic default font being set.
+      font: null,
     });
 
-    doc.registerFont('DejaVu', FONT_PATH);
+    // Register the Unicode font when the asset is present. If it isn't
+    // (e.g. the .ttf was never deployed to this environment), register the
+    // same alias against PDFKit's built-in Helvetica instead — every
+    // .font('DejaVu') call below then just renders in Helvetica rather than
+    // throwing and taking down the whole export. Unicode coverage
+    // (Urdu/Arabic) is lost only in this fallback case; the export itself
+    // still succeeds.
+    try {
+      doc.registerFont('DejaVu', FONT_PATH);
+    } catch (fontError) {
+      console.warn(
+        `[exportSerializers] DejaVu font not found at ${FONT_PATH} — ` +
+        'falling back to Helvetica for this PDF export.',
+        fontError,
+      );
+      doc.registerFont('DejaVu', 'Helvetica');
+    }
 
     const chunks: Buffer[] = [];
     doc.on('data',  (chunk: Buffer) => chunks.push(chunk));
@@ -497,7 +547,7 @@ export function buildPdf(
       pageNum++;
       doc.addPage();
       const y = drawPdfTitle(doc, title, subtitle, MARGIN);
-      return drawPdfTableHeader(doc, y);
+      return drawPdfTableHeader(doc, cols, y);
     }
 
     // First page.
@@ -511,13 +561,13 @@ export function buildPdf(
       return;
     }
 
-    y = drawPdfTableHeader(doc, y);
+    y = drawPdfTableHeader(doc, cols, y);
 
     for (let i = 0; i < entries.length; i++) {
       if (y + ROW_HEIGHT > PAGE_HEIGHT - BOTTOM_MARGIN) {
         y = startNewPage();
       }
-      y = drawPdfRow(doc, entries[i], y, i % 2 === 0);
+      y = drawPdfRow(doc, cols, entries[i], y, i % 2 === 0);
     }
 
     drawFooter();

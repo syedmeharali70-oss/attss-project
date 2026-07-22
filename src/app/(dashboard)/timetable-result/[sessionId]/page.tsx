@@ -24,7 +24,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useRouter, useSearchParams, usePathname } from "next/navigation";
-import { ArrowLeft, AlertCircle, CheckCircle2, History, BookmarkPlus } from "lucide-react";
+import { ArrowLeft, AlertCircle, CheckCircle2, History, BookmarkPlus, Download } from "lucide-react";
 
 import SessionSummaryCard, { type SessionSummary } from "@/components/timetable-result/SessionSummaryCard";
 import TimetableFilters, {
@@ -351,6 +351,28 @@ export default function TimetableResultPage() {
             sessionId={sessionId}
             onPublish={() => setPublishDialogOpen(true)}
           />
+
+          {/* Export — reconnects the existing /api/export/session/[sessionId]/[format]
+              endpoint (ADMIN only, already implemented and authorized). Not gated on
+              publish status: the route itself has no such restriction — it exports
+              whatever entries currently exist for this session. */}
+          {entries.length > 0 && (
+            <div className="flex items-center justify-end gap-1.5">
+              {(["csv", "excel", "pdf"] as const).map((fmt) => (
+                <a
+                  key={fmt}
+                  href={`/api/export/session/${sessionId}/${fmt}`}
+                  download
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200
+                             text-[11px] font-semibold text-gray-500 hover:text-[#3B96FF]
+                             hover:border-[#3B96FF]/30 transition-all no-underline"
+                >
+                  <Download size={12} />
+                  Export {fmt.toUpperCase()}
+                </a>
+              ))}
+            </div>
+          )}
 
           {/* Phase 27F: version badge + actions (published sessions only) */}
           {session.status === "published" && (

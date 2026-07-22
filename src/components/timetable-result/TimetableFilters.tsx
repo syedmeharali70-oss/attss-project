@@ -60,7 +60,7 @@ export interface TimetableEntry {
   slotId:              number;
   roomType:            string;
   curriculumVersionLabel: string;
-  violations: Array<{
+  violations?: Array<{
     violationId:   number;
     severity:      string;
     violationType: string;

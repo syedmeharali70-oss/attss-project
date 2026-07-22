@@ -26,7 +26,7 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { useRouter }   from "next/navigation";
 import {
-  Calendar, AlertCircle, Loader2, LayoutGrid, ChevronDown,
+  Calendar, AlertCircle, Loader2, LayoutGrid, ChevronDown, Download,
 } from "lucide-react";
 import { apiFetch }     from "@/lib/apiFetch";
 import { getHomeRoute } from "@/lib/auth/homeRoutes";
@@ -307,18 +307,44 @@ export default function TimetablePage() {
     <div className="space-y-5">
 
       {/* Page header */}
-      <div className="flex items-center gap-3">
-        <div className="w-9 h-9 rounded-xl bg-[#EEF5FF] flex items-center justify-center">
-          <Calendar size={18} className="text-[#3B96FF]" />
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-[#EEF5FF] flex items-center justify-center">
+            <Calendar size={18} className="text-[#3B96FF]" />
+          </div>
+          <div>
+            <h1 className="text-[18px] font-bold text-gray-950">My Timetable</h1>
+            <p className="text-[12px] text-gray-400 mt-0.5">
+              {isFaculty
+                ? `Welcome${userName ? `, ${userName}` : ""}. Your scheduled classes for the selected term.`
+                : `Welcome${userName ? `, ${userName}` : ""}. Your section's timetable for the selected term.`}
+            </p>
+          </div>
         </div>
-        <div>
-          <h1 className="text-[18px] font-bold text-gray-950">My Timetable</h1>
-          <p className="text-[12px] text-gray-400 mt-0.5">
-            {isFaculty
-              ? `Welcome${userName ? `, ${userName}` : ""}. Your scheduled classes for the selected term.`
-              : `Welcome${userName ? `, ${userName}` : ""}. Your section's timetable for the selected term.`}
-          </p>
-        </div>
+
+        {/* Export — reconnects the existing /api/export/timetable/[termId]/[format]
+            endpoint (ADMIN + FACULTY, already implemented and authorized, with
+            server-side self-restriction to the caller's own entries). FACULTY
+            only: the backend does not authorize STUDENT for this route (middleware
+            routeAccess is ['ADMIN', 'FACULTY']), so no link is rendered for
+            STUDENT — showing one would just produce a 403 on click. */}
+        {isFaculty && selectedTermId && data && data.count > 0 && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            {(["csv", "excel", "pdf"] as const).map((fmt) => (
+              <a
+                key={fmt}
+                href={`/api/export/timetable/${selectedTermId}/${fmt}`}
+                download
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200
+                           text-[11px] font-semibold text-gray-500 hover:text-[#3B96FF]
+                           hover:border-[#3B96FF]/30 transition-all no-underline"
+              >
+                <Download size={12} />
+                {fmt.toUpperCase()}
+              </a>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Selectors */}

@@ -264,7 +264,7 @@ export async function GET(
     // format === 'pdf'
     const title    = `Timetable — Session #${sessionId}`;
     const subtitle = `${session.term.label} · ${session.status}`;
-    const buffer   = await buildPdf(entries, title, subtitle);
+    const buffer   = await buildPdf(entries, title, subtitle, /* includeFacultyColumn */ true);
 
     return new NextResponse(new Uint8Array(buffer), {
       status:  200,

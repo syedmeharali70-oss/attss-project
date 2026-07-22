@@ -1,93 +1,86 @@
 "use client";
 
 /**
- * src/app/(dashboard)/timetable-result/page.tsx
+ * src/app/(dashboard)/published-timetables/page.tsx
  *
- * NAVIGATION HELPER ONLY.
+ * Lists all published timetables ordered by publication date descending.
+ * Each record includes term, publisher, fitness metrics, violation counts,
+ * generation count, and notes. A "View Timetable" action navigates to
+ * the timetable result page for the associated session.
  *
- * This page lists scheduling sessions that have a viewable timetable
- * (status: completed or published) so the admin can select one to inspect.
- *
- * Scope boundary — this page does NOT:
- *   - Allow editing or deleting sessions
- *   - Trigger scheduler runs
- *   - Show violation details
- *   - Manage publications
- *
- * All of those concerns belong to other pages. This page's sole job is to
- * provide a navigable list of sessions that have timetable data available,
- * linking each to /timetable-result/[sessionId].
+ * This page is READ-ONLY. No publish, delete, edit, or unpublish actions
+ * are present — those belong to later roadmap phases.
  */
 
 import React, { useState, useEffect, useCallback } from "react";
-import { useRouter } from "next/navigation";
-import { TableProperties, AlertCircle, ChevronRight, CheckCircle2, BookMarked } from "lucide-react";
-import { apiFetch } from "@/lib/apiFetch";
+import { useRouter }                                from "next/navigation";
+import {
+  BookMarked,
+  AlertCircle,
+  TableProperties,
+  ExternalLink,
+  Download,
+} from "lucide-react";
+import { formatFitnessNullable } from "@/lib/formatFitness";
+import { apiFetch }              from "@/lib/apiFetch";
 
-interface SessionListItem {
-  sessionId:      number;
-  status:         string;
-  algorithm:      string;
-  fitnessScore:   number | null;
-  hardViolations: number;
-  softViolations: number;
-  generationCount: number | null;
-  startedAt:      string | null;
-  finishedAt:     string | null;
-  term: {
-    termId: number;
-    label:  string;
-  };
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+interface PublishedTimetable {
+  publishId:        number;
+  sessionId:        number;
+  termId:           number;
+  termLabel:        string;
+  publishedAt:      string;
+  publishedByName:  string;
+  notes:            string | null;
+  fitnessScore:     number | null;
+  hardViolations:   number;
+  softViolations:   number;
+  generationCount:  number | null;
 }
 
-const STATUS_COLORS: Record<string, string> = {
-  completed: "bg-emerald-50 text-emerald-600 border-emerald-100",
-  published: "bg-purple-50 text-purple-600 border-purple-100",
-};
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
-const STATUS_ICONS: Record<string, React.ReactNode> = {
-  completed: <CheckCircle2 size={12} className="shrink-0" />,
-  published: <BookMarked   size={12} className="shrink-0" />,
-};
-
-function formatExecutionTime(startedAt: string | null, finishedAt: string | null): string {
-  if (!startedAt || !finishedAt) return "—";
-  const ms = new Date(finishedAt).getTime() - new Date(startedAt).getTime();
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
+function formatDate(iso: string): string {
+  return new Date(iso).toLocaleDateString(undefined, {
+    year:  "numeric",
+    month: "short",
+    day:   "numeric",
+    hour:  "2-digit",
+    minute: "2-digit",
+  });
 }
 
-export default function TimetableResultListPage() {
+// ── Page component ─────────────────────────────────────────────────────────────
+
+export default function PublishedTimetablesPage() {
   const router = useRouter();
-  const [sessions,    setSessions]    = useState<SessionListItem[]>([]);
-  const [loading,     setLoading]     = useState(true);
-  const [fetchError,  setFetchError]  = useState<string | null>(null);
 
-  const fetchSessions = useCallback(async () => {
+  const [records,    setRecords]    = useState<PublishedTimetable[]>([]);
+  const [loading,    setLoading]    = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
+  const fetchRecords = useCallback(async () => {
     setLoading(true);
     setFetchError(null);
     try {
-      const res    = await apiFetch("/api/scheduling-sessions");
-      const result = await res.json();
-      if (result.success && Array.isArray(result.data)) {
-        // Filter client-side to completed/published in case the API doesn't support multi-value status
-        const viewable = result.data.filter(
-          (s: SessionListItem) => s.status === "completed" || s.status === "published"
-        );
-        setSessions(viewable);
-      } else {
-        setSessions([]);
-        setFetchError(result.message || "Failed to load sessions.");
+      const res  = await apiFetch("/api/published-timetables");
+      const data = await res.json();
+
+      if (!res.ok || !data.success) {
+        setFetchError(data.message ?? "Failed to load published timetables.");
+        return;
       }
+      setRecords(Array.isArray(data.data) ? data.data : []);
     } catch {
-      setSessions([]);
-      setFetchError("Network error while loading sessions.");
+      setFetchError("Network error while loading published timetables.");
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { fetchSessions(); }, [fetchSessions]);
+  useEffect(() => { fetchRecords(); }, [fetchRecords]);
 
   return (
     <div className="space-y-8 text-gray-700">
@@ -95,13 +88,13 @@ export default function TimetableResultListPage() {
       {/* Header */}
       <div className="bg-white p-6 rounded-2xl border border-gray-100 shadow-[0_4px_24px_rgba(0,0,0,0.01)]">
         <div className="flex items-center gap-4">
-          <div className="p-3 bg-[#E6F2FF] rounded-xl text-[#3B96FF]">
-            <TableProperties size={22} />
+          <div className="p-3 bg-purple-50 rounded-xl text-purple-600">
+            <BookMarked size={22} />
           </div>
           <div>
-            <h2 className="text-[16px] font-bold text-gray-950">Timetable Results</h2>
+            <h2 className="text-[16px] font-bold text-gray-950">Published Timetables</h2>
             <p className="text-[12px] text-gray-400 font-medium">
-              Select a completed or published session to view its generated timetable
+              Official timetables that have been published for each academic term
             </p>
           </div>
         </div>
@@ -115,79 +108,154 @@ export default function TimetableResultListPage() {
         </div>
       )}
 
-      {/* Session list */}
+      {/* List */}
       <div className="bg-white rounded-2xl border border-gray-100 shadow-[0_4px_24px_rgba(0,0,0,0.01)] overflow-hidden">
         <div className="px-6 py-4 border-b border-gray-50 flex items-center justify-between">
-          <h3 className="text-[14px] font-bold text-gray-950">Available Results</h3>
+          <h3 className="text-[14px] font-bold text-gray-950">All Publications</h3>
           {!loading && (
-            <span className="text-[11px] font-bold text-[#3B96FF] bg-[#E6F2FF] px-2.5 py-1 rounded-full">
-              {sessions.length} {sessions.length === 1 ? "session" : "sessions"}
+            <span className="text-[11px] font-bold text-purple-600 bg-purple-50 px-2.5 py-1 rounded-full">
+              {records.length} {records.length === 1 ? "timetable" : "timetables"}
             </span>
           )}
         </div>
 
         {loading ? (
           <div className="flex items-center justify-center py-20 text-[12px] text-gray-400 font-medium">
-            Loading sessions…
+            Loading published timetables…
           </div>
-        ) : sessions.length === 0 && !fetchError ? (
-          <div className="text-center py-16 px-6 text-gray-400 font-medium border-t border-gray-50">
-            <TableProperties size={32} className="mx-auto mb-3 text-gray-200" />
-            <p className="text-[13px] font-bold text-gray-500 mb-1">No results available yet</p>
+        ) : records.length === 0 && !fetchError ? (
+          <div className="text-center py-16 px-6 text-gray-400 font-medium">
+            <BookMarked size={32} className="mx-auto mb-3 text-gray-200" />
+            <p className="text-[13px] font-bold text-gray-500 mb-1">No published timetables yet</p>
             <p className="text-[12px]">
-              Run the scheduler on a pending session first. Completed and published sessions appear here.
+              Complete and publish a scheduling session to see it here.
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-gray-50">
-            {sessions.map((session) => (
-              <button
-                key={session.sessionId}
-                onClick={() => router.push(`/timetable-result/${session.sessionId}`)}
-                className="w-full text-left px-6 py-4 hover:bg-gray-50/60 transition-colors group flex items-center gap-4"
-              >
-                {/* Status badge */}
-                <span className={`inline-flex items-center gap-1.5 text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0 ${STATUS_COLORS[session.status] ?? "bg-gray-50 text-gray-500 border-gray-200"}`}>
-                  {STATUS_ICONS[session.status]}
-                  {session.status}
-                </span>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-gray-100 bg-gray-50/70">
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Term</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Published</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Published By</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-right">Fitness</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-center">Hard</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-center">Soft</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-center w-[80px]">Gen.</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Notes</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider w-[160px]"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-50">
+                {records.map((r) => (
+                  <tr key={r.publishId} className="hover:bg-gray-50/60 transition-colors">
 
-                {/* Term + session info */}
-                <div className="flex-1 min-w-0">
-                  <p className="text-[13px] font-bold text-gray-900 truncate">
-                    {session.term.label}
-                  </p>
-                  <p className="text-[11px] text-gray-400 font-medium mt-0.5">
-                    Session #{session.sessionId} · {session.algorithm}
-                  </p>
-                </div>
+                    {/* Term */}
+                    <td className="py-3.5 px-4">
+                      <span className="text-[13px] font-bold text-gray-900 block">{r.termLabel}</span>
+                      <span className="text-[10px] text-gray-400">Session #{r.sessionId}</span>
+                    </td>
 
-                {/* Stats */}
-                <div className="flex items-center gap-6 shrink-0">
-                  <div className="text-right hidden sm:block">
-                    <p className="text-[11px] font-bold text-gray-700">
-                      {session.hardViolations === 0
-                        ? <span className="text-emerald-600">No hard violations</span>
-                        : <span className="text-red-500">{session.hardViolations} hard</span>
-                      }
-                    </p>
-                    <p className="text-[10px] text-gray-400 mt-0.5">
-                      {session.softViolations} soft · {session.generationCount ?? "—"} gen
-                    </p>
-                  </div>
-                  <div className="text-right hidden md:block">
-                    <p className="text-[11px] font-bold text-gray-700">
-                      {formatExecutionTime(session.startedAt, session.finishedAt)}
-                    </p>
-                    <p className="text-[10px] text-gray-400 mt-0.5">runtime</p>
-                  </div>
-                  <ChevronRight size={16} className="text-gray-300 group-hover:text-[#3B96FF] transition-colors" />
-                </div>
-              </button>
-            ))}
+                    {/* Published At */}
+                    <td className="py-3.5 px-4">
+                      <span className="text-[12px] text-gray-600 font-medium whitespace-nowrap">
+                        {formatDate(r.publishedAt)}
+                      </span>
+                    </td>
+
+                    {/* Published By */}
+                    <td className="py-3.5 px-4">
+                      <span className="text-[12px] text-gray-600 font-medium">{r.publishedByName}</span>
+                    </td>
+
+                    {/* Fitness Score */}
+                    <td className="py-3.5 px-4 text-right">
+                      <span className="text-[12px] font-bold text-[#1A6FD4]">
+                        {formatFitnessNullable(r.fitnessScore)}
+                      </span>
+                    </td>
+
+                    {/* Hard Violations */}
+                    <td className="py-3.5 px-4 text-center">
+                      <span className={`text-[12px] font-bold ${r.hardViolations === 0 ? "text-emerald-600" : "text-red-600"}`}>
+                        {r.hardViolations}
+                      </span>
+                    </td>
+
+                    {/* Soft Violations */}
+                    <td className="py-3.5 px-4 text-center">
+                      <span className="text-[12px] font-bold text-amber-600">{r.softViolations}</span>
+                    </td>
+
+                    {/* Generation Count */}
+                    <td className="py-3.5 px-4 text-center">
+                      <span className="text-[12px] text-gray-500">{r.generationCount ?? "—"}</span>
+                    </td>
+
+                    {/* Notes */}
+                    <td className="py-3.5 px-4 max-w-[200px]">
+                      {r.notes ? (
+                        <span
+                          className="text-[11px] text-gray-500 block truncate"
+                          title={r.notes}
+                        >
+                          {r.notes}
+                        </span>
+                      ) : (
+                        <span className="text-gray-300 text-[11px]">—</span>
+                      )}
+                    </td>
+
+                    {/* View Timetable + Export — export links point to the existing,
+                        already-authorized /api/export/timetable/[termId]/[format]
+                        endpoint (ADMIN + FACULTY, self-restricted for FACULTY).
+                        Reconnects the existing export infrastructure to the UI —
+                        no new backend logic. */}
+                    <td className="py-3.5 px-4 text-right">
+                      <div className="flex items-center justify-end gap-3">
+                        <button
+                          onClick={() => router.push(`/timetable-result/${r.sessionId}`)}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold text-[#3B96FF] hover:text-[#1A6FD4] transition-colors"
+                          title={`View timetable for ${r.termLabel}`}
+                        >
+                          <ExternalLink size={11} />
+                          View
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {(["csv", "excel", "pdf"] as const).map((fmt) => (
+                            <a
+                              key={fmt}
+                              href={`/api/export/timetable/${r.termId}/${fmt}`}
+                              download
+                              className="inline-flex items-center gap-0.5 text-[10px] font-bold text-gray-400
+                                         hover:text-[#3B96FF] transition-colors no-underline"
+                              title={`Export ${r.termLabel} as ${fmt.toUpperCase()}`}
+                            >
+                              <Download size={10} />
+                              {fmt.toUpperCase()}
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
+
+      {/* Navigation hint */}
+      {!loading && records.length > 0 && (
+        <div className="flex items-center gap-2 text-[12px] text-gray-400 font-medium">
+          <TableProperties size={14} />
+          <span>
+            Click <strong>View</strong> to see the full timetable grid, convergence chart, and violation diagnostics.
+          </span>
+        </div>
+      )}
     </div>
   );
 }

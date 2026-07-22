@@ -299,7 +299,12 @@ export async function GET(
     const subtitle = callerFacultyId !== null
       ? entries[0]?.facultyFullName ?? 'Faculty Schedule'
       : 'Full Timetable';
-    const buffer   = await buildPdf(entries, title, subtitle);
+    const buffer   = await buildPdf(
+    entries,
+    title,
+    subtitle,
+    callerFacultyId === null
+);
 
     return new NextResponse(new Uint8Array(buffer), {
       status:  200,
