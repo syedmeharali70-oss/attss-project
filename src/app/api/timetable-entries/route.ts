@@ -69,7 +69,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const { sessionId } = parsed.data;
 
     // ── Fetch entries + session summary in parallel ─────────────────────────
-    const [rawEntries, session] = await Promise.all([
+    const [rawEntries, session, latestRunAudit] = await Promise.all([
       prisma.timetableEntry.findMany({
         where: { sessionId },
         select: {
@@ -154,6 +154,17 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           finishedAt:      true,
           term: { select: { termId: true, label: true } },
         },
+      }),
+
+      // Validation warningCount isn't persisted as a SchedulingSession column —
+      // it only exists inside the audit entry the run endpoint writes. Most
+      // recent session_run entry for this session; metadata shape may vary
+      // (dry-run entries have a different planningSummary shape), so the
+      // warningCount is read defensively below, not assumed present.
+      prisma.auditLog.findFirst({
+        where:   { sessionId, action: 'session_run' },
+        orderBy: { performedAt: 'desc' },
+        select:  { metadata: true },
       }),
     ]);
 
@@ -243,6 +254,16 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         ? session.finishedAt.getTime() - session.startedAt.getTime()
         : null;
 
+    // metadata is a loosely-typed Json field — every level is checked before
+    // use rather than assumed present. null when no session_run audit entry
+    // exists yet, or when its metadata doesn't have the expected shape.
+    const auditMetadata = latestRunAudit?.metadata as
+      | { planningSummary?: { warningCount?: unknown } }
+      | null
+      | undefined;
+    const rawWarningCount = auditMetadata?.planningSummary?.warningCount;
+    const validationWarningCount = typeof rawWarningCount === 'number' ? rawWarningCount : null;
+
     const sessionSummary = {
       sessionId:       session.sessionId,
       status:          session.status,
@@ -252,6 +273,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       softViolations:  session.softViolations,
       generationCount: session.generationCount,
       executionTimeMs,
+      validationWarningCount,
       term: {
         termId: session.term.termId,
         label:  session.term.label,

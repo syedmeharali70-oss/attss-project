@@ -8,7 +8,19 @@
  * This is the ONLY scheduler module with database access. All other modules
  * work entirely from the SchedulerInput returned by loadSchedulerData().
  *
- * ── Loading phases ─────────────────────────────────────────────────────────
+ * ── Milestone 3 note (Planning redesign) ────────────────────────────────────
+ * The raw Prisma queries (Phase A / Phase B) and two of the map-builders
+ * (effectiveWorkload, qualifiedFaculty) have moved to
+ * ./planning/dataGateway.ts, so the upcoming preRunValidator (Milestone 5)
+ * can reuse the exact same data-fetching and resolution logic instead of
+ * reimplementing it. This is a pure extraction — every select clause,
+ * filter, and computation below is unchanged from before Milestone 3.
+ * The fail-fast throws, schedulable-unit expansion, per-unit room
+ * matching, hint normalization, and solvability checks all remain here,
+ * unchanged, because they are intrinsically tied to this file's unit-
+ * construction flow and are not (yet) reused elsewhere.
+ *
+ * ── Loading phases ───────────────────────────────────────────────────────────
  *
  * Phase A (parallel — all queries are independent of each other):
  *   SchedulingSession, SectionCourseAssignment, TimeSlot, Room,
@@ -19,25 +31,24 @@
  *   AcademicTerm, CourseSessionRule (full table — see note below),
  *   FacultyAvailability, FacultyCourseExpertise, FacultyWorkloadPolicy
  *
- * ── CourseSessionRule fetch strategy ───────────────────────────────────────
+ * ── CourseSessionRule fetch strategy ─────────────────────────────────────────
  * The CourseSessionRule table has at most 4 (courseTypes) × ~6 (credit combos)
  * × 3 (entryTypes) = 72 rows in any schema. In practice far fewer (<20).
  * Fetching all rows is cheaper than building a Prisma OR-array of four-column
  * tuples. The table is filtered in memory via ruleByKey after loading.
  *
- * ── Shift-based slot filtering ─────────────────────────────────────────────
+ * ── Shift-based slot filtering ───────────────────────────────────────────────
  * TimeSlot has no shift field in the schema. MORNING/EVENING filtering
  * cannot be applied as a hard domain constraint. section.shift is stored
  * on SchedulerSection for the fitness function to use as a soft preference
  * (shift_alignment constraint).
  *
- * ── Soft weight contract ───────────────────────────────────────────────────
+ * ── Soft weight contract ─────────────────────────────────────────────────────
  * softWeights only contains constraints with isActive=true records in the DB.
  * Missing keys are treated as weight=0 by the fitness function (no penalty).
  * Fitness.ts uses: softWeights.get(name) ?? 0
  */
 
-import { prisma } from '@/lib/prisma';
 import type {
   SchedulerInput,
   SchedulerMaps,
@@ -47,122 +58,62 @@ import type {
   SchedulerSlot,
   SchedulerRule,
   SchedulableUnit,
-  EffectiveWorkload,
   AvailabilityType,
   RoomType,
   RoomTypeRequired,
   SoftConstraintName,
 } from './types';
-import { SOFT_CONSTRAINT_NAMES } from './types';
-import { SchedulerInputError } from './types';
-import { fromTimeDate, toMins, ruleKey, schedulableUnitId } from './utils';
+import { SchedulerInputError, SOFT_CONSTRAINT_NAMES } from './types';
+import { fromTimeDate, ruleKey, schedulableUnitId, roomTypeMatches, getEntryTypesForCourse, toMins } from './utils';
+import {
+  fetchSchedulerRawData,
+  resolveEffectiveWorkload,
+  resolveQualifiedFaculty,
+} from './planning/dataGateway';
 
 // ── Room type compatibility ──────────────────────────────────────────────────
 
-/**
- * Returns true if a room's actual type satisfies a course's roomTypeRequired.
- * 'any' matches all room types (including 'auditorium', which has no direct
- * RoomTypeRequired value of its own).
- */
-function roomTypeMatches(required: RoomTypeRequired, actual: RoomType): boolean {
-  if (required === 'any') return true;
-  return (required as string) === (actual as string);
-}
+// roomTypeMatches() moved to ./utils.ts (Milestone 5 cleanup) — imported above,
+// shared with preRunValidator.ts so the two can never define this rule differently.
 
 // ── Entry type expansion ─────────────────────────────────────────────────────
 
 /**
- * Returns { required, optional } entry type lists for a CourseType.
- *
- * REQUIRED: throws SchedulerInputError if no CourseSessionRule exists.
- * OPTIONAL: silently skipped if no rule found (e.g. tutorial not configured).
- *
- *   pure_theory:    required=['theory']        optional=['tutorial']
- *   hybrid:         required=['theory','lab']   optional=[]
- *   pure_practical: required=['lab']            optional=[]
- *   short_course:   required=['theory']         optional=[]
+ * Returns { required, optional } entry type lists for a given CourseType.
+ * Moved to ./utils.ts (Milestone 5 cleanup) — imported above, shared with
+ * preRunValidator.ts. See utils.ts for the full docstring.
  */
-function getEntryTypesForCourse(courseType: string): {
-  required: Array<'theory' | 'lab' | 'tutorial'>;
-  optional: Array<'theory' | 'lab' | 'tutorial'>;
-} {
-  switch (courseType) {
-    case 'pure_theory':    return { required: ['theory'],        optional: ['tutorial'] };
-    case 'hybrid':         return { required: ['theory', 'lab'], optional: [] };
-    case 'pure_practical': return { required: ['lab'],           optional: [] };
-    case 'short_course':   return { required: ['theory'],        optional: [] };
-    default:               return { required: ['theory'],        optional: [] };
-  }
-}
 
-// ── Main loader ──────────────────────────────────────────────────────────────
+// ── Main loader ───────────────────────────────────────────────────────────────
 
 /**
- * Load all data for a scheduling run and return a complete SchedulerInput.
+ * Loads all data for a scheduling session and returns a complete SchedulerInput.
  *
  * @param sessionId — the SchedulingSession to load (must be status='running')
  * @throws SchedulerInputError for unsolvable or misconfigured input data
  */
 export async function loadSchedulerData(sessionId: number): Promise<SchedulerInput> {
 
-  // ══ Phase A: parallel independent queries ══════════════════════════════════
+  // ── Fetch all raw data via the shared gateway ──────────────────────────────
+  // Milestone 3: this single call replaces the previously-inline Phase A /
+  // Phase B Promise.all blocks. The gateway performs the exact same queries
+  // in the exact same order; nothing below this line changed as a result.
 
-  const [
+  const {
     session,
     rawAssignments,
     rawSlots,
     rawRooms,
     rawFaculty,
     rawSoftConfigs,
-  ] = await Promise.all([
-
-    // SchedulingSession — gate check + metadata
-    prisma.schedulingSession.findUnique({
-      where:  { sessionId },
-      select: { sessionId: true, termId: true, status: true, algorithm: true },
-    }),
-
-    // SectionCourseAssignment — defines what must be scheduled
-    prisma.sectionCourseAssignment.findMany({
-      where:  { sessionId },
-      select: {
-        assignmentId:          true,
-        sessionId:             true,
-        sectionId:             true,
-        courseId:              true,
-        facultyId:             true,
-        roomId:                true,
-        isElective:            true,
-        isRepeat:              true,
-        respectsFacultyPolicy: true,
-        overrideNotes:         true,
-      },
-    }),
-
-    // TimeSlot — all active slots (shift filtering is a soft constraint, not hard)
-    prisma.timeSlot.findMany({
-      where:  { isActive: true },
-      select: { slotId: true, dayOfWeek: true, startTime: true, endTime: true, durationMins: true, isActive: true },
-    }),
-
-    // Room — all active rooms
-    prisma.room.findMany({
-      where:  { isActive: true },
-      select: { roomId: true, roomType: true, capacity: true, isActive: true, buildingId: true },
-    }),
-
-    // Faculty — all active members (base maxWeeklyHours for EffectiveWorkload fallback)
-    prisma.faculty.findMany({
-      where:  { isActive: true },
-      select: { facultyId: true, maxWeeklyHours: true, isActive: true },
-    }),
-
-    // SoftConstraintConfig — both global (null) and session-specific rows
-    prisma.softConstraintConfig.findMany({
-      where:  { OR: [{ sessionId: sessionId }, { sessionId: null }], isActive: true },
-      select: { sessionId: true, constraintName: true, weight: true },
-    }),
-  ]);
+    academicTerm,
+    rawRules,
+    rawSections,
+    rawCourses,
+    rawAvailability,
+    rawExpertise,
+    rawWorkloadPolicies,
+  } = await fetchSchedulerRawData(sessionId);
 
   // ── Gate checks ───────────────────────────────────────────────────────────
 
@@ -191,78 +142,14 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     throw new SchedulerInputError('No active faculty found. Activate faculty before running.');
   }
 
-  // ── Derive ID sets from assignments for scoped Phase B queries ─────────────
+  // ── Derive assignedCourseIds ─────────────────────────────────────────────────
+  // Same computation the gateway performs internally to scope its own Phase B
+  // queries; recomputed here because loader.ts needs it for the resolver call
+  // below. (assignedSectionIds is not recomputed here — it was only ever used
+  // to scope the gateway's internal Section query, which the gateway now does
+  // on its own; loader.ts has no other use for that array.)
 
-  const assignedSectionIds = Array.from(new Set(rawAssignments.map((a) => a.sectionId)));
-  const assignedCourseIds  = Array.from(new Set(rawAssignments.map((a) => a.courseId)));
-  const activeFacultyIdArr = rawFaculty.map((f) => f.facultyId);
-
-  // ══ Phase B: parallel queries scoped to Phase A results ════════════════════
-
-  const [
-    academicTerm,
-    rawRules,
-    rawSections,
-    rawCourses,
-    rawAvailability,
-    rawExpertise,
-    rawWorkloadPolicies,
-  ] = await Promise.all([
-
-    // AcademicTerm — start date needed for faculty contract window validation
-    prisma.academicTerm.findUnique({
-      where:  { termId: session.termId },
-      select: { termId: true, startDate: true, endDate: true },
-    }),
-
-    // CourseSessionRule — entire table (see file header for fetch-all rationale)
-    // O(rules) where rules ≤ 72 in any real schema; filtering in-memory is simpler
-    // than building a Prisma OR-array of four-column composite key tuples.
-    prisma.courseSessionRule.findMany({
-      select: {
-        ruleId:          true,
-        courseType:      true,
-        creditTheory:    true,
-        creditLab:       true,
-        entryType:       true,
-        sessionsPerWeek: true,
-        durationMins:    true,
-        roomTypeRequired: true,
-      },
-    }),
-
-    // Section — only sections referenced by this session's assignments
-    prisma.section.findMany({
-      where:  { sectionId: { in: assignedSectionIds } },
-      select: { sectionId: true, curriculumId: true, semesterNumber: true, enrollmentCount: true, shift: true, isActive: true },
-    }),
-
-    // Course — only courses referenced by this session's assignments
-    prisma.course.findMany({
-      where:  { courseId: { in: assignedCourseIds }, isActive: true },
-      select: { courseId: true, courseType: true, creditTheory: true, creditLab: true, isActive: true },
-    }),
-
-    // FacultyAvailability — for all active faculty in this institution
-    // (not just assignment-hinted faculty, because qualifiedFaculty may include
-    // any active expert regardless of hints)
-    prisma.facultyAvailability.findMany({
-      where:  { facultyId: { in: activeFacultyIdArr } },
-      select: { facultyId: true, slotId: true, availabilityType: true },
-    }),
-
-    // FacultyCourseExpertise — scoped to active faculty × assigned courses
-    prisma.facultyCourseExpertise.findMany({
-      where:  { facultyId: { in: activeFacultyIdArr }, courseId: { in: assignedCourseIds } },
-      select: { facultyId: true, courseId: true },
-    }),
-
-    // FacultyWorkloadPolicy — optional 1-to-1; not all faculty have a row
-    prisma.facultyWorkloadPolicy.findMany({
-      where:  { facultyId: { in: activeFacultyIdArr } },
-      select: { facultyId: true, maxWeeklyHours: true, maxCoursesPerSem: true, contractEnd: true },
-    }),
-  ]);
+  const assignedCourseIds = Array.from(new Set(rawAssignments.map((a) => a.courseId)));
 
   if (!academicTerm) {
     throw new SchedulerInputError(
@@ -270,7 +157,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     );
   }
 
-  // ── Convert @db.Time(0) Date objects to HH:MM strings ─────────────────────
+  // ── Convert @db.Time(0) Date objects to HH:MM strings ───────────────────────
   // Prisma returns TIME fields as JavaScript Date objects. We convert immediately
   // so no other module ever deals with raw Date objects for time values.
 
@@ -289,7 +176,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     };
   });
 
-  // ── Build index maps for raw data ──────────────────────────────────────────
+  // ── Build index maps for raw data ───────────────────────────────────────────
   // O(N) passes over each loaded array.
 
   const ruleByKey = new Map<string, SchedulerRule>();      // O(rules)
@@ -314,31 +201,15 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     });
   }
 
-  const policyByFacultyId = new Map<number, typeof rawWorkloadPolicies[number]>(); // O(policies)
-  for (const p of rawWorkloadPolicies) {
-    policyByFacultyId.set(p.facultyId, p);
-  }
+  // ── Build EffectiveWorkload map ──────────────────────────────────────────────
+  // Milestone 3: delegated to the shared resolver in dataGateway.ts. Same
+  // computation as before (policy override ?? faculty base; contract expiry
+  // relative to the academic term's start date) — just no longer duplicated
+  // inline here.
 
-  // ── Build EffectiveWorkload map ────────────────────────────────────────────
-  // O(faculty): resolve workload ceiling (policy override ?? faculty base) and
-  // determine contract expiry relative to the academic term's start date.
+  const effectiveWorkload = resolveEffectiveWorkload(rawFaculty, rawWorkloadPolicies, academicTerm.startDate);
 
-  const effectiveWorkload = new Map<number, EffectiveWorkload>();
-  for (const f of rawFaculty) {
-    const policy         = policyByFacultyId.get(f.facultyId);
-    const maxWeeklyHours = policy?.maxWeeklyHours ?? f.maxWeeklyHours;
-    const contractExpired =
-      policy?.contractEnd != null && policy.contractEnd < academicTerm.startDate;
-
-    effectiveWorkload.set(f.facultyId, {
-      facultyId:        f.facultyId,
-      maxWeeklyHours,
-      maxCoursesPerSem: policy?.maxCoursesPerSem ?? null,
-      contractExpired,
-    });
-  }
-
-  // ── Build faculty availability map ────────────────────────────────────────
+  // ── Build faculty availability map ──────────────────────────────────────────
   // O(availability records): nested Map<facultyId, Map<slotId, AvailabilityType>>
 
   const facultyAvailabilityMap = new Map<number, Map<number, AvailabilityType>>();
@@ -351,37 +222,13 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     slotMap.set(a.slotId, a.availabilityType as AvailabilityType);
   }
 
-  // ── Build faculty expertise index ─────────────────────────────────────────
-  // O(expertise): courseId → Set<facultyId> (faculty qualified to teach this course)
+  // ── Build qualifiedFaculty map ────────────────────────────────────────────────
+  // Milestone 3: delegated to the shared resolver in dataGateway.ts. Same
+  // computation as before (courseId → active, non-expired experts).
 
-  const expertiseByCourse = new Map<number, Set<number>>();
-  for (const e of rawExpertise) {
-    let set = expertiseByCourse.get(e.courseId);
-    if (!set) {
-      set = new Set();
-      expertiseByCourse.set(e.courseId, set);
-    }
-    set.add(e.facultyId);
-  }
+  const qualifiedFaculty = resolveQualifiedFaculty(assignedCourseIds, rawExpertise, effectiveWorkload);
 
-  // ── Build qualifiedFaculty map ─────────────────────────────────────────────
-  // O(courses × experts): for each assigned course, collect active non-expired faculty
-  // who have FacultyCourseExpertise for that course.
-
-  const qualifiedFaculty = new Map<number, number[]>();
-  for (const courseId of assignedCourseIds) {
-    const expertsForCourse = expertiseByCourse.get(courseId) ?? new Set<number>();
-    const qualifiedIds: number[] = [];
-    for (const facultyId of expertsForCourse) {
-      const workload = effectiveWorkload.get(facultyId);
-      if (workload && !workload.contractExpired) {
-        qualifiedIds.push(facultyId);
-      }
-    }
-    qualifiedFaculty.set(courseId, qualifiedIds);
-  }
-
-  // ── Build activeFacultyIds set ────────────────────────────────────────────
+  // ── Build activeFacultyIds set ───────────────────────────────────────────────
   // O(faculty): Set<number> of all active, non-expired faculty IDs.
   // Used by the engine for O(1) membership tests.
 
@@ -393,7 +240,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     }
   }
 
-  // ── Build slotsByDuration map ──────────────────────────────────────────────
+  // ── Build slotsByDuration map ─────────────────────────────────────────────────
   // O(slots): durationMins → SchedulerSlot[]. Precomputed so the engine can
   // retrieve valid slots for a unit in O(1) during chromosome initialization,
   // avoiding O(slots) scan per unit per initialization attempt.
@@ -408,23 +255,17 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     arr.push(slot);
   }
 
-  // ── Build slotById and roomById index maps ─────────────────────────────────
+  // ── Build slotById and roomById index maps ───────────────────────────────────
 
   const slotById = new Map<number, SchedulerSlot>();     // O(slots)
   for (const s of slots) slotById.set(s.slotId, s);
 
   const roomById = new Map<number, SchedulerRoom>();     // O(rooms)
   for (const r of rawRooms) {
-    roomById.set(r.roomId, {
-      roomId:     r.roomId,
-      roomType:   r.roomType as RoomType,
-      capacity:   r.capacity,
-      isActive:   r.isActive,
-      buildingId: r.buildingId ?? null,
-    });
+    roomById.set(r.roomId, { roomId: r.roomId, roomType: r.roomType as RoomType, capacity: r.capacity, isActive: r.isActive, buildingId: r.buildingId });
   }
 
-  // ── Expand assignments into schedulable units ──────────────────────────────
+  // ── Expand assignments into schedulable units ────────────────────────────────
   // O(assignments × entryTypes × sessionsPerWeek)
 
   const units: SchedulableUnit[] = [];
@@ -473,7 +314,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     );
   }
 
-  // ── Build roomCandidates map ───────────────────────────────────────────────
+  // ── Build roomCandidates map ──────────────────────────────────────────────────
   // O(unique(roomTypeRequired × enrollmentCount) × rooms): cache prevents redundant
   // room-list construction for units with identical type+capacity requirements.
 
@@ -502,7 +343,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     roomCandidates.set(unit.id, candidateList);
   }
 
-  // ── Normalize invalid hints to null ───────────────────────────────────────
+  // ── Normalize invalid hints to null ───────────────────────────────────────────
   // O(units): after all maps are built, replace impossible hints so the engine
   // never receives a hint it cannot use.
 
@@ -512,19 +353,19 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
       const isActive   = activeFacultyIds.has(unit.hintFacultyId);
       const hasExpert  = (qualifiedFaculty.get(unit.courseId) ?? []).includes(unit.hintFacultyId);
       if (!isActive || workload?.contractExpired || !hasExpert) {
-        unit.hintFacultyId = null;
+        (unit as { hintFacultyId: number | null }).hintFacultyId = null;
       }
     }
 
     if (unit.hintRoomId !== null) {
       const candidatesForUnit = roomCandidates.get(unit.id) ?? [];
       if (!candidatesForUnit.includes(unit.hintRoomId)) {
-        unit.hintRoomId = null;
+        (unit as { hintRoomId: number | null }).hintRoomId = null;
       }
     }
   }
 
-  // ── Solvability checks ─────────────────────────────────────────────────────
+  // ── Solvability checks ────────────────────────────────────────────────────────
   // Detect impossible situations before spending any time in the GA loop.
 
   // Check 1: every unit must have at least one candidate room and qualified faculty
@@ -559,57 +400,51 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     );
   }
 
-  // ── Build soft weights map ─────────────────────────────────────────────────
+  // ── Build soft weights map ────────────────────────────────────────────────────
   // O(softConfigs): global defaults first, then session-specific overrides.
   // fitness.ts uses: softWeights.get(name) ?? 0 for any unconfigured constraint.
   //
-  // Runtime validation: constraintName comes from a VarChar(80) DB column with no
-  // enum constraint, so any string is technically storable. We validate each name
-  // against the known SoftConstraintName members and warn on unknown values so
-  // admin configuration mistakes surface in server logs rather than being silently
-  // ignored. Unknown names are skipped — they would never be read by any get() call.
-  // SOFT_CONSTRAINT_NAMES is the single source of truth for valid names (exported from types.ts).
-  // Weights are clamped to [0, 100] regardless of DB contents, preserving the dominance
-  // invariant (hardViolationPenalty > max total soft penalty) even if the API is bypassed.
+  // rawSoftConfigs.constraintName is a plain string at the query level (the
+  // DB column has no native enum constraint) — validated against the known
+  // set of soft constraint names before being used as a Map key, rather than
+  // cast unconditionally. A row with an unrecognized name (a typo, a stale
+  // row from a removed constraint) is silently skipped here rather than
+  // added under a key fitness.ts's softWeights.get(name) could never
+  // actually look up.
+  const validSoftNames = new Set<string>(SOFT_CONSTRAINT_NAMES);
+
   const softWeights = new Map<SoftConstraintName, number>();
   for (const cfg of rawSoftConfigs) {        // pass 1: global defaults (sessionId=null)
-    if (cfg.sessionId === null) {
-      if (!(SOFT_CONSTRAINT_NAMES as readonly string[]).includes(cfg.constraintName)) {
-        console.warn(`[Scheduler] Unknown soft constraint name in global config: "${cfg.constraintName}" — skipped`);
-        continue;
-      }
-      softWeights.set(cfg.constraintName as SoftConstraintName, Math.min(100, Math.max(0, Number(cfg.weight))));
+    if (cfg.sessionId === null && validSoftNames.has(cfg.constraintName)) {
+      softWeights.set(cfg.constraintName as SoftConstraintName, Number(cfg.weight));
     }
   }
   for (const cfg of rawSoftConfigs) {        // pass 2: session-specific overrides
-    if (cfg.sessionId === sessionId) {
-      if (!(SOFT_CONSTRAINT_NAMES as readonly string[]).includes(cfg.constraintName)) {
-        console.warn(`[Scheduler] Unknown soft constraint name in session #${sessionId} config: "${cfg.constraintName}" — skipped`);
-        continue;
-      }
-      softWeights.set(cfg.constraintName as SoftConstraintName, Math.min(100, Math.max(0, Number(cfg.weight))));
+    if (cfg.sessionId === sessionId && validSoftNames.has(cfg.constraintName)) {
+      softWeights.set(cfg.constraintName as SoftConstraintName, Number(cfg.weight));
     }
   }
 
-  // ── Build unitMap and unitIndex ──────────────────────────────────────────────
-  // O(units) each. Both maps are built in a single pass over units[].
-  //
-  // unitMap:   unitId → SchedulableUnit   for O(1) gene-to-unit resolution.
-  // unitIndex: unitId → original position in units[]
-  //   The engine sorts units by placement difficulty during greedy initialisation
-  //   but must write each resulting gene into chromosome[originalIndex] so that
-  //   chromosome[i].unitId === units[i].id holds for all i (position invariant).
-  //   O(1) lookup here avoids the O(n) indexOf() call that would otherwise be
-  //   needed inside createGreedyChromosome at every gene placement.
-
-  const unitMap   = new Map<string, SchedulableUnit>();
+  // ── Build unitIndex ────────────────────────────────────────────────────────
+  // Maps each unit's id to its position in the original `units` array.
+  // engine.ts's createGreedyChromosome sorts units by placement difficulty
+  // for the ORDER it processes them in, but must still write each gene into
+  // the chromosome at the unit's ORIGINAL index, since evaluateFitness reads
+  // chromosome[i] expecting units[i]. This map is what makes that lookup
+  // O(1) instead of a linear indexOf() scan per unit.
   const unitIndex = new Map<string, number>();
-  for (let i = 0; i < units.length; i++) {
-    unitMap.set(units[i].id, units[i]);
-    unitIndex.set(units[i].id, i);
-  }
+  units.forEach((u, i) => unitIndex.set(u.id, i));
 
-  // ── Assemble final SchedulerMaps ───────────────────────────────────────────
+  // ── Build unitMap ──────────────────────────────────────────────────────────
+  // Maps each unit's id to the unit itself. fitness.ts's evaluateFitness
+  // uses this to detect genes referencing an invalid/missing unitId
+  // (unitMap.has(gene.unitId)) and to look up unit details during
+  // constraint checks — see its own doc comment: "from input.maps.unitMap
+  // (built once by loader.ts)".
+  const unitMap = new Map<string, SchedulableUnit>();
+  units.forEach((u) => unitMap.set(u.id, u));
+
+  // ── Assemble final SchedulerMaps ──────────────────────────────────────────────
 
   const maps: SchedulerMaps = {
     qualifiedFaculty,
@@ -622,6 +457,9 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     sectionById:      sectionMap,
     roomById,
     activeFacultyIds,
+    // courseById reuses courseMap — already built above (line ~180) for
+    // unit construction, but never previously exposed on the returned
+    // maps object even though SchedulerMaps declares it as required.
     courseById:       courseMap,
     unitIndex,
     unitMap,

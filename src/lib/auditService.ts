@@ -48,6 +48,7 @@ export type AuditAction =
   | 'swap'
   | 'rollback'
   | 'session_run'
+  | 'session_dry_run'
   | 'publish'
   | 'clone'
   | 'version_created';

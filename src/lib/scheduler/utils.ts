@@ -8,11 +8,20 @@
  * Time functions use 24-hour HH:MM strings throughout. The conversion
  * from Prisma @db.Time(0) Date objects happens in loader.ts; utils.ts
  * works only with already-converted strings.
+ *
+ * ── Milestone 5 cleanup note (Planning redesign) ────────────────────────────
+ * roomTypeMatches() and getEntryTypesForCourse() moved here from loader.ts,
+ * where they were private (non-exported) functions. preRunValidator.ts had
+ * been carrying its own local copies of both — a duplication of scheduler
+ * business logic across two files that could silently drift apart. Both
+ * loader.ts and preRunValidator.ts now import these from this single
+ * shared location. Neither function's behavior changed in the move — see
+ * each function's own comment for the exact original source.
  */
 
-import type { SchedulerSlot } from './types';
+import type { SchedulerSlot, RoomType, RoomTypeRequired } from './types';
 
-// ── Time arithmetic ─────────────────────────────────────────────────────────
+// ── Time arithmetic ──────────────────────────────────────────────────────────
 
 /**
  * Convert a Prisma @db.Time(0) Date object to "HH:MM" string.
@@ -78,7 +87,7 @@ export function areSlotsConsecutive(a: SchedulerSlot, b: SchedulerSlot): boolean
   return aEnd === bStart;
 }
 
-// ── Slot matching ───────────────────────────────────────────────────────────
+// ── Slot matching ─────────────────────────────────────────────────────────────
 
 /**
  * Returns true if the slot's durationMins matches the required duration.
@@ -90,7 +99,7 @@ export function slotMatchesDuration(slot: SchedulerSlot, durationMins: number): 
   return slot.durationMins === durationMins;
 }
 
-// ── Random helpers ──────────────────────────────────────────────────────────
+// ── Random helpers ────────────────────────────────────────────────────────────
 
 /**
  * Return a random integer in [0, max).
@@ -127,10 +136,10 @@ export function withProbability(rate: number): boolean {
   return Math.random() < rate;
 }
 
-// ── Array utilities ─────────────────────────────────────────────────────────
+// ── Array utilities ───────────────────────────────────────────────────────────
 
 /**
- * Chunk an array into sub-arrays of at most `size` elements.
+ * Split an array into chunks of at most `size` elements.
  * Used by writer.ts for batched createMany() calls on large entry sets.
  */
 export function chunk<T>(arr: T[], size: number): T[][] {
@@ -164,7 +173,7 @@ export function argMin(values: number[]): number {
   return minIdx;
 }
 
-// ── Composite key helpers ───────────────────────────────────────────────────
+// ── Composite key helpers ────────────────────────────────────────────────────
 
 /**
  * Build the CourseSessionRule lookup key from a course's characteristics and
@@ -191,4 +200,51 @@ export function schedulableUnitId(
   sessionIndex: number,
 ): string {
   return `${assignmentId}:${entryType}:${sessionIndex}`;
+}
+
+// ── Room / course-rule matching (moved here from loader.ts — Milestone 5) ────
+
+/**
+ * Returns true if a room's actual type satisfies a course's roomTypeRequired.
+ * 'any' matches all room types (including 'auditorium', which has no direct
+ * RoomTypeRequired value of its own).
+ *
+ * Moved verbatim from loader.ts's private roomTypeMatches() — same two
+ * lines, same behavior. loader.ts and preRunValidator.ts both import this
+ * single copy now instead of each carrying their own.
+ */
+export function roomTypeMatches(required: RoomTypeRequired, actual: RoomType): boolean {
+  if (required === 'any') return true;
+  return (required as string) === (actual as string);
+}
+
+/**
+ * Returns { required, optional } entry type lists for a given CourseType.
+ *
+ * REQUIRED entry types will throw SchedulerInputError if no CourseSessionRule exists.
+ * OPTIONAL entry types are silently skipped if no rule is found (e.g. tutorial
+ * sessions are configured per-course, not mandatory).
+ *
+ * pure_theory:   required=['theory']         optional=['tutorial']
+ * hybrid:        required=['theory','lab']   optional=[]
+ * pure_practical:required=['lab']            optional=[]
+ * short_course:  required=['theory']         optional=[]
+ *
+ * Moved verbatim from loader.ts's private getEntryTypesForCourse() — same
+ * switch statement, same cases, same default. The SchedulerInputError
+ * mentioned above is thrown by the CALLER (loader.ts) when a required
+ * entry type has no matching rule — this function itself never throws;
+ * it only returns which entry types are required vs optional.
+ */
+export function getEntryTypesForCourse(courseType: string): {
+  required: Array<'theory' | 'lab' | 'tutorial'>;
+  optional: Array<'theory' | 'lab' | 'tutorial'>;
+} {
+  switch (courseType) {
+    case 'pure_theory':    return { required: ['theory'],        optional: ['tutorial'] };
+    case 'hybrid':         return { required: ['theory', 'lab'], optional: [] };
+    case 'pure_practical': return { required: ['lab'],           optional: [] };
+    case 'short_course':   return { required: ['theory'],        optional: [] };
+    default:               return { required: ['theory'],        optional: [] };
+  }
 }

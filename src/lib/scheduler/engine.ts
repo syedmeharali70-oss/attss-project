@@ -60,9 +60,36 @@ import type {
   EngineResult,
   Chromosome,
   Gene,
+  AvailabilityType,
 } from './types';
 import { randomInt, withProbability, randomFrom, shuffleInPlace, argMin } from './utils';
 import { evaluateFitness } from './fitness';
+// TEMPORARY DEBUG IMPORT — see the instrumentation block below. Remove this
+// import along with the instrumentation once the trace is complete.
+import { checkDoubleBookings, V } from './constraints';
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TEMPORARY DEBUG INSTRUMENTATION — trace FACULTY_DOUBLE_BOOKING origin.
+//
+// Added to determine, for one scheduler run, whether double-booking
+// violations already exist in the Generation-0 population immediately after
+// greedy/diversified construction, or are introduced later by crossover,
+// mutation, or are only first visible at fitness evaluation.
+//
+// Purely observational: reuses the real checkDoubleBookings() detection
+// logic from constraints.ts (not a reimplementation, so these counts can
+// never disagree with what fitness evaluation itself would report) and only
+// calls console.log. Does not affect chromosome construction, selection,
+// crossover, mutation, or fitness scoring in any way — every function below
+// that calls this helper is otherwise completely unmodified.
+//
+// REMOVE this block, the import above, and every debugCountFacultyDoubleBookings
+// call site once the trace is complete.
+// ═══════════════════════════════════════════════════════════════════════════════
+function debugCountFacultyDoubleBookings(chromosome: Chromosome, input: SchedulerInput): number {
+  const violations = checkDoubleBookings(chromosome, input.maps.unitMap, input.maps.slotById);
+  return violations.filter((v) => v.violationType === V.FACULTY_DOUBLE_BOOKING).length;
+}
 
 // ── Local occupancy tracking ─────────────────────────────────────────────────
 //
@@ -169,6 +196,31 @@ const CONFLICT_COST_HARD = 100;
 const CONFLICT_COST_HINT = 1;
 
 /**
+ * Shared availability check — the single source of truth for "is this
+ * faculty available for this slot", used by both scorePlacement (below,
+ * construction-time) and mutateSingleGene (mutation-time), so the two can
+ * never drift apart on what "available" means.
+ *
+ * Mirrors the exact semantics already established and audited in
+ * constraints.ts's checkFacultyUnavailability: no record for this faculty
+ * at all → available; no record for this specific slot → available; a
+ * record whose availabilityType is anything other than 'unavailable'
+ * (e.g. 'preferred', 'available') → available. Only an explicit
+ * 'unavailable' record makes this false.
+ *
+ * Pure. O(1): two Map.get() calls.
+ */
+function isFacultyAvailable(
+  facultyId:              number,
+  slotId:                 number,
+  facultyAvailabilityMap: Map<number, Map<number, AvailabilityType>>,
+): boolean {
+  const slotMap = facultyAvailabilityMap.get(facultyId);
+  if (!slotMap) return true; // no records at all → available
+  return slotMap.get(slotId) !== 'unavailable';
+}
+
+/**
  * Compute the conflict cost of placing (facultyId, roomId, slotId) for a unit
  * given the current local occupancy.
  *
@@ -176,32 +228,45 @@ const CONFLICT_COST_HINT = 1;
  *   cost  = CONFLICT_COST_HARD × (faculty already in slot)
  *          + CONFLICT_COST_HARD × (room already in slot)
  *          + CONFLICT_COST_HARD × (section already in slot)
+ *          + CONFLICT_COST_HARD × (faculty explicitly unavailable for slot)
  *          + CONFLICT_COST_HINT × (hintFacultyId set and not matched)
  *          + CONFLICT_COST_HINT × (hintRoomId set and not matched)
  *
- * Returns 0 for a perfectly conflict-free, hint-respecting placement.
- * Returns 1–2 for a conflict-free placement that misses one or both hints.
- * Returns ≥ 100 for any placement with a hard conflict.
+ * Faculty unavailability is weighted identically to the other three hard
+ * conflicts, not as a separate penalty tier — an unavailable placement and
+ * a double-booked placement are equally unacceptable from this function's
+ * point of view, both scoring ≥ 100. This is what makes findBestPlacement's
+ * existing lowest-score-wins loop naturally prefer an available placement
+ * over an unavailable one whenever both are sampled, without any change to
+ * findBestPlacement's own control flow — and naturally fall back to the
+ * best-scored option found (possibly still unavailable) if the sampled
+ * space contains no available alternative, which is the "last resort"
+ * behavior by construction, not a separately-coded case.
  *
- * Pure. Does not modify occupancy. Does not access SchedulerInput —
- * all information needed is on the unit itself and the occupancy maps.
- * O(1): three Set.has() calls and two comparisons.
+ * Returns 0 for a perfectly conflict-free, hint-respecting, available placement.
+ * Returns 1–2 for a conflict-free, available placement that misses one or both hints.
+ * Returns ≥ 100 for any placement with a hard conflict or an unavailable faculty.
+ *
+ * Pure. Does not modify occupancy or facultyAvailabilityMap.
+ * O(1): three Set.has() calls, one isFacultyAvailable() call, two comparisons.
  */
 export function scorePlacement(
-  unit:      SchedulableUnit,
-  facultyId: number,
-  roomId:    number,
-  slotId:    number,
-  occupancy: LocalOccupancy,
+  unit:                    SchedulableUnit,
+  facultyId:               number,
+  roomId:                  number,
+  slotId:                  number,
+  occupancy:               LocalOccupancy,
+  facultyAvailabilityMap:  Map<number, Map<number, AvailabilityType>>,
 ): number {
-  const facultyConflict = (occupancy.facultySlots.get(facultyId)?.has(slotId)) ? 1 : 0;
-  const roomConflict    = (occupancy.roomSlots.get(roomId)?.has(slotId))        ? 1 : 0;
-  const sectionConflict = (occupancy.sectionSlots.get(unit.sectionId)?.has(slotId)) ? 1 : 0;
+  const facultyConflict    = (occupancy.facultySlots.get(facultyId)?.has(slotId)) ? 1 : 0;
+  const roomConflict       = (occupancy.roomSlots.get(roomId)?.has(slotId))        ? 1 : 0;
+  const sectionConflict    = (occupancy.sectionSlots.get(unit.sectionId)?.has(slotId)) ? 1 : 0;
+  const facultyUnavailable = isFacultyAvailable(facultyId, slotId, facultyAvailabilityMap) ? 0 : 1;
 
   const facultyHintMiss = (unit.hintFacultyId !== null && facultyId !== unit.hintFacultyId) ? 1 : 0;
   const roomHintMiss    = (unit.hintRoomId    !== null && roomId    !== unit.hintRoomId)    ? 1 : 0;
 
-  return (CONFLICT_COST_HARD * (facultyConflict + roomConflict + sectionConflict))
+  return (CONFLICT_COST_HARD * (facultyConflict + roomConflict + sectionConflict + facultyUnavailable))
        + (CONFLICT_COST_HINT * (facultyHintMiss + roomHintMiss));
 }
 
@@ -227,16 +292,26 @@ export interface PlacementResult {
  *      This avoids redundant work when the candidate space is small — if only
  *      6 combinations exist, we score all 6 exactly once rather than running
  *      200 iterations over the same 6 combinations repeatedly.
- *   3. Iterate the triple nested loop (faculty × room × slot), scoring each
- *      combination with scorePlacement.
- *   4. Track the best (lowest-score) placement seen. Short-circuit immediately
+ *   3. Pre-check whether at least one (faculty, slot) pair among the
+ *      candidates has the faculty available (O(F × S), independent of the
+ *      shuffle). If so, unavailable (faculty, slot) pairs are pruned in
+ *      step 4 below — skipped before scoring, not counted against the
+ *      iteration limit — so the limited iteration budget is spent comparing
+ *      genuinely viable combinations instead of ones already known to
+ *      violate availability. If no available pair exists at all, nothing is
+ *      pruned and every combination is scored, exactly as before this
+ *      pre-check existed.
+ *   4. Iterate the triple nested loop (faculty × room × slot), scoring each
+ *      non-pruned combination with scorePlacement.
+ *   5. Track the best (lowest-score) placement seen. Short-circuit immediately
  *      on score 0 — no hint misses, no hard conflicts, nothing better exists.
- *   5. Return the best found. Never returns null — the loader solvability check
+ *   6. Return the best found. Never returns null — the loader solvability check
  *      guarantees all three candidate lists are non-empty.
  *
  * Pure in intent: reads occupancy and maps, does not modify either.
- * O(min(maxPlacementAttempts, F × R × S)) where F = qualified faculty,
- * R = candidate rooms, S = matching slots.
+ * O(F × S) for the pruning pre-check, plus
+ * O(min(maxPlacementAttempts, F × R × S)) for the main loop, where
+ * F = qualified faculty, R = candidate rooms, S = matching slots.
  */
 export function findBestPlacement(
   unit:      SchedulableUnit,
@@ -273,6 +348,19 @@ export function findBestPlacement(
   const totalCombinations = facultyCandidates.length * roomCandidates.length * slotCandidates.length;
   const iterationLimit    = Math.min(maxPlacementAttempts, totalCombinations);
 
+  // Pruning check: does at least one (faculty, slot) combination exist where
+  // the faculty is available? Room doesn't factor into availability, so this
+  // is checked over faculty × slot only, independent of shuffling — existence
+  // doesn't depend on order. If true, unavailable (faculty, slot) pairs are
+  // skipped below before scoring — scorePlacement is never called for them,
+  // and they never consume iteration budget. If false (every combination is
+  // unavailable), nothing is skipped and the loop below scores every
+  // combination exactly as before this optimisation — scorePlacement's
+  // availability term remains the deciding factor in that fallback case.
+  const anyAvailableCombo = facultyCandidates.some((facultyId) =>
+    slotCandidates.some((slot) => isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap)),
+  );
+
   let bestFacultyId = shuffledFaculty[0];
   let bestRoomId    = shuffledRooms[0];
   let bestSlotId    = shuffledSlots[0].slotId;
@@ -283,7 +371,11 @@ export function findBestPlacement(
   for (const facultyId of shuffledFaculty) {
     for (const roomId of shuffledRooms) {
       for (const slot of shuffledSlots) {
-        const score = scorePlacement(unit, facultyId, roomId, slot.slotId, occupancy);
+        if (anyAvailableCombo && !isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap)) {
+          continue; // known-bad combination pruned before scoring — not counted as an attempt
+        }
+
+        const score = scorePlacement(unit, facultyId, roomId, slot.slotId, occupancy, maps.facultyAvailabilityMap);
 
         if (score < bestScore) {
           bestScore     = score;
@@ -526,6 +618,14 @@ export function singlePointCrossover(
 // ── Single-gene mutation ──────────────────────────────────────────────────────
 
 /**
+ * Maximum extra random draws for slotId when the first draw lands on a slot
+ * the mutated gene's faculty has marked unavailable. Deliberately small — a
+ * handful of retries is enough to usually find an available alternative
+ * when one exists among the candidate slots, without turning mutation into
+ * an exhaustive search (that would undermine its role as a diversity
+ * operator; see mutateSingleGene's JSDoc below).
+ */
+/**
  * Replace one gene's resource assignment with a new placement sampled uniformly
  * from the precomputed candidate maps. Returns a new Gene object.
  *
@@ -534,9 +634,19 @@ export function singlePointCrossover(
  *   roomCandidates[unitId]         → placed room satisfies roomTypeRequired and capacity
  *   slotsByDuration[durationMins]  → placed slot matches the required session duration
  *
- * Does NOT guarantee absence of resource conflicts (double-booking, unavailability).
- * Fitness evaluation handles conflict detection; mutation's role is only to
- * introduce domain-valid variation.
+ * Does NOT guarantee absence of resource conflicts (double-booking, room/
+ * section conflicts) — fitness evaluation handles detection of those, and
+ * mutation's role there is only to introduce domain-valid variation.
+ *
+ * Faculty availability is treated differently: once facultyId is drawn, the
+ * slot is chosen uniformly at random from the subset of slotCandidates where
+ * that faculty is available (via the same isFacultyAvailable() helper
+ * scorePlacement uses), not from the full candidate list. Only when that
+ * subset is empty — every candidate slot is unavailable for the drawn
+ * faculty — does selection fall back to the full slot pool. This is still a
+ * uniform random choice, just over a (usually smaller) pre-filtered set
+ * rather than the full one; it does not make mutation deterministic, and
+ * preserves its role as a source of diversity rather than a repair operator.
  *
  * unitId is NEVER modified. The returned Gene carries the original gene.unitId.
  * This preserves the position invariant: mutation changes what resource is placed
@@ -545,7 +655,8 @@ export function singlePointCrossover(
  * Requires all three candidate lists to be non-empty — guaranteed by the loader
  * solvability check before the GA starts.
  *
- * O(1): three Map.get calls and three randomFrom calls.
+ * O(S) to build the available-slot subset (S = slotCandidates.length),
+ * plus O(1) for the three randomFrom draws.
  */
 export function mutateSingleGene(
   gene:  Gene,
@@ -556,11 +667,22 @@ export function mutateSingleGene(
   const roomCandidates    = maps.roomCandidates.get(unit.id)             ?? [];
   const slotCandidates    = maps.slotsByDuration.get(unit.durationMins)  ?? [];
 
+  const facultyId = randomFrom(facultyCandidates);
+  const roomId    = randomFrom(roomCandidates);
+
+  // Prefer a slot this faculty is actually available for; fall back to the
+  // full pool only if none of the candidate slots are available for them.
+  const availableSlots = slotCandidates.filter(
+    (slot) => isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap),
+  );
+  const slotPool = availableSlots.length > 0 ? availableSlots : slotCandidates;
+  const slotId   = randomFrom(slotPool).slotId;
+
   return {
     unitId:    gene.unitId,                        // ← never changes
-    facultyId: randomFrom(facultyCandidates),
-    roomId:    randomFrom(roomCandidates),
-    slotId:    randomFrom(slotCandidates).slotId,
+    facultyId,
+    roomId,
+    slotId,
   };
 }
 
@@ -673,6 +795,20 @@ export function createInitialPopulation(input: SchedulerInput): Population {
     population.push(createDiversifiedChromosome(input));
   }
 
+  // TEMPORARY DEBUG — Stage 1: Generation 0, immediately after construction,
+  // before any crossover or mutation has run.
+  {
+    let debugTotal = 0;
+    population.forEach((chromosome, i) => {
+      const count = debugCountFacultyDoubleBookings(chromosome, input);
+      debugTotal += count;
+      if (count > 0) {
+        console.log(`[DEBUG][Stage1:Gen0][chromosome ${i}] FACULTY_DOUBLE_BOOKING = ${count}`);
+      }
+    });
+    console.log(`[DEBUG][Stage1:Gen0] TOTAL across initial population (${population.length} chromosomes): ${debugTotal}`);
+  }
+
   return population;
 }
 
@@ -766,6 +902,7 @@ export function evolveOneGeneration(
   population: Population,
   fitnesses:  FitnessResult[],
   input:      SchedulerInput,
+  debugGenLabel?: number, // TEMPORARY — for debug log labeling only, see below
 ): Population {
   const {
     populationSize,
@@ -790,8 +927,24 @@ export function evolveOneGeneration(
       ? singlePointCrossover(parentA, parentB)
       : [...parentA];
 
+    // TEMPORARY DEBUG — Stage 2: immediately after crossover, before mutation.
+    {
+      const count = debugCountFacultyDoubleBookings(child, input);
+      if (count > 0) {
+        console.log(`[DEBUG][Stage2:Gen${debugGenLabel}:offspring${i}] after crossover, FACULTY_DOUBLE_BOOKING = ${count}`);
+      }
+    }
+
     // Mutation produces a new Chromosome array (mutateChromosome is pure).
     child = mutateChromosome(child, input.units, input.maps, mutationRate);
+
+    // TEMPORARY DEBUG — Stage 3: immediately after mutation.
+    {
+      const count = debugCountFacultyDoubleBookings(child, input);
+      if (count > 0) {
+        console.log(`[DEBUG][Stage3:Gen${debugGenLabel}:offspring${i}] after mutation, FACULTY_DOUBLE_BOOKING = ${count}`);
+      }
+    }
 
     offspring.push(child);
   }
@@ -840,6 +993,14 @@ export function runGA(input: SchedulerInput): EngineResult {
   let population  = createInitialPopulation(input);
   let fitnesses   = evaluatePopulation(population, input);
 
+  // TEMPORARY DEBUG — Stage 4: immediately after fitness evaluation of the
+  // initial (Generation 0) population.
+  {
+    let debugTotal = 0;
+    population.forEach((chromosome) => { debugTotal += debugCountFacultyDoubleBookings(chromosome, input); });
+    console.log(`[DEBUG][Stage4:Gen0] TOTAL FACULTY_DOUBLE_BOOKING after fitness evaluation: ${debugTotal}`);
+  }
+
   // Best score and chromosome seen across all generations.
   // Deep-copied immediately so overallBest is independent of the population array.
   const initialBestIndex = argMin(fitnesses.map((f) => f.score));
@@ -876,8 +1037,15 @@ export function runGA(input: SchedulerInput): EngineResult {
     if (stagnationCounter >= stagnationLimit) break;
 
     // Evolve to the next generation.
-    population = evolveOneGeneration(population, fitnesses, input);
+    population = evolveOneGeneration(population, fitnesses, input, gen + 1);
     fitnesses  = evaluatePopulation(population, input);
+
+    // TEMPORARY DEBUG — Stage 4: immediately after fitness evaluation, this generation.
+    {
+      let debugTotal = 0;
+      population.forEach((chromosome) => { debugTotal += debugCountFacultyDoubleBookings(chromosome, input); });
+      console.log(`[DEBUG][Stage4:Gen${gen + 1}] TOTAL FACULTY_DOUBLE_BOOKING after fitness evaluation: ${debugTotal}`);
+    }
   }
 
   // ── Final detailed evaluation ───────────────────────────────────────────────

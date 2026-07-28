@@ -6,7 +6,7 @@ import {
   formatZodErrors,
 } from '@/lib/validation';
 
-// ─── Session status guard (shared across POST / PUT / DELETE) ────────────────
+// ── Session status guard (shared across POST / PUT / DELETE) ────────────────
 async function getSessionAndCheckStatus(
   sessionId: number
 ): Promise<{ session: { sessionId: number; status: string } | null; blocked: NextResponse | null }> {
@@ -159,37 +159,44 @@ export async function POST(request: NextRequest) {
 
     const data = validation.data;
 
-    // Session guard must run first — it gates everything else
+    // Session guard
     const { blocked } = await getSessionAndCheckStatus(data.sessionId);
     if (blocked) return blocked;
 
-    // Point 4: section and course are independent — fetch in parallel
-    const [section, course] = await Promise.all([
-      prisma.section.findUnique({
-        where:   { sectionId: data.sectionId },
-        include: { curriculum: { select: { curriculumId: true } } },
-      }),
-      prisma.course.findUnique({ where: { courseId: data.courseId } }),
-    ]);
-
+    // Verify section exists and is active
+    const section = await prisma.section.findUnique({
+      where:   { sectionId: data.sectionId },
+      include: { curriculum: { select: { curriculumId: true } } },
+    });
     if (!section) {
-      return NextResponse.json({ success: false, message: 'Section not found' }, { status: 404 });
+      return NextResponse.json(
+        { success: false, message: 'Section not found' },
+        { status: 404 }
+      );
     }
     if (!section.isActive) {
       return NextResponse.json(
-        { success: false, message: 'Cannot assign courses to an inactive section' }, { status: 409 }
-      );
-    }
-    if (!course) {
-      return NextResponse.json({ success: false, message: 'Course not found' }, { status: 404 });
-    }
-    if (!course.isActive) {
-      return NextResponse.json(
-        { success: false, message: 'Cannot assign an inactive course' }, { status: 409 }
+        { success: false, message: 'Cannot assign courses to an inactive section' },
+        { status: 409 }
       );
     }
 
-    // Curriculum membership check depends on section.curriculum.curriculumId
+    // Verify course exists and is active
+    const course = await prisma.course.findUnique({ where: { courseId: data.courseId } });
+    if (!course) {
+      return NextResponse.json(
+        { success: false, message: 'Course not found' },
+        { status: 404 }
+      );
+    }
+    if (!course.isActive) {
+      return NextResponse.json(
+        { success: false, message: 'Cannot assign an inactive course' },
+        { status: 409 }
+      );
+    }
+
+    // Business rule: course must be in the section's curriculum
     const curriculumCourse = await prisma.curriculumCourse.findFirst({
       where: {
         curriculumId: section.curriculum.curriculumId,
@@ -206,54 +213,60 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Point 4: faculty and room hints are independent — fetch in parallel when both provided
-    if (data.facultyId != null || data.roomId != null) {
-      const [faculty, room] = await Promise.all([
-        data.facultyId != null
-          ? prisma.faculty.findUnique({ where: { facultyId: data.facultyId } })
-          : Promise.resolve(null),
-        data.roomId != null
-          ? prisma.room.findUnique({ where: { roomId: data.roomId } })
-          : Promise.resolve(null),
-      ]);
-
-      if (data.facultyId != null) {
-        if (!faculty) {
-          return NextResponse.json({ success: false, message: 'Faculty member not found' }, { status: 404 });
-        }
-        if (!faculty.isActive) {
-          return NextResponse.json(
-            { success: false, message: 'Cannot assign an inactive faculty member' }, { status: 409 }
-          );
-        }
-        // Expertise check depends on faculty existing — runs after the parallel fetch
-        const expertise = await prisma.facultyCourseExpertise.findUnique({
-          where: { facultyId_courseId: { facultyId: data.facultyId, courseId: data.courseId } },
-        });
-        if (!expertise) {
-          return NextResponse.json(
-            {
-              success: false,
-              message: `Faculty member "${faculty.fullName}" does not have recorded expertise for course "${course.code}". Update their course expertise first.`,
-            },
-            { status: 409 }
-          );
-        }
+    // Faculty hint validation (optional)
+    if (data.facultyId != null) {
+      const faculty = await prisma.faculty.findUnique({ where: { facultyId: data.facultyId } });
+      if (!faculty) {
+        return NextResponse.json(
+          { success: false, message: 'Faculty member not found' },
+          { status: 404 }
+        );
       }
+      if (!faculty.isActive) {
+        return NextResponse.json(
+          { success: false, message: 'Cannot assign an inactive faculty member' },
+          { status: 409 }
+        );
+      }
+      // Check faculty expertise — must be qualified to teach this course
+      const expertise = await prisma.facultyCourseExpertise.findUnique({
+        where: { facultyId_courseId: { facultyId: data.facultyId, courseId: data.courseId } },
+      });
+      if (!expertise) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Faculty member "${faculty.fullName}" does not have recorded expertise for course "${course.code}". Update their course expertise first.`,
+          },
+          { status: 409 }
+        );
+      }
+    }
 
-      if (data.roomId != null) {
-        if (!room) {
-          return NextResponse.json({ success: false, message: 'Room not found' }, { status: 404 });
-        }
-        if (!room.isActive) {
-          return NextResponse.json(
-            { success: false, message: 'Cannot assign an inactive room' }, { status: 409 }
-          );
-        }
+    // Room hint validation (optional)
+    if (data.roomId != null) {
+      const room = await prisma.room.findUnique({ where: { roomId: data.roomId } });
+      if (!room) {
+        return NextResponse.json(
+          { success: false, message: 'Room not found' },
+          { status: 404 }
+        );
+      }
+      if (!room.isActive) {
+        return NextResponse.json(
+          { success: false, message: 'Cannot assign an inactive room' },
+          { status: 409 }
+        );
       }
     }
 
     try {
+      // source is not set explicitly here — SectionCourseAssignment.source
+      // defaults to 'MANUAL' at the schema level (see Milestone 1), which is
+      // already correct for a row created directly through this admin-facing
+      // endpoint. Only the generator (assignmentGenerator.ts) and the clone
+      // endpoint (clone_route.ts) need to override that default, since they
+      // explicitly write 'AUTO' / 'COPY'.
       const assignment = await prisma.sectionCourseAssignment.create({
         data: {
           sessionId:             data.sessionId,
@@ -374,6 +387,21 @@ export async function PUT(request: NextRequest) {
       }
     }
 
+    // NEW (Planning redesign, Milestone 7): editing facultyId, roomId, or
+    // overrideNotes is the specific, deliberate admin action that means
+    // "I am taking manual control of this assignment." The moment any of
+    // these three fields is touched — regardless of the row's current
+    // source (AUTO, COPY, or already MANUAL) — source flips to MANUAL.
+    // This is a one-way transition: nothing in this codebase ever moves a
+    // row's source back to AUTO or COPY once it becomes MANUAL. isElective,
+    // isRepeat, and respectsFacultyPolicy are metadata/policy flags, not
+    // evidence of a faculty/room override decision, so editing only those
+    // does not flip source.
+    const touchesOverrideFields =
+      patch.facultyId     !== undefined ||
+      patch.roomId        !== undefined ||
+      patch.overrideNotes !== undefined;
+
     const assignment = await prisma.sectionCourseAssignment.update({
       where: { assignmentId },
       data: {
@@ -383,6 +411,7 @@ export async function PUT(request: NextRequest) {
         ...(patch.isRepeat             !== undefined && { isRepeat:             patch.isRepeat }),
         ...(patch.respectsFacultyPolicy !== undefined && { respectsFacultyPolicy: patch.respectsFacultyPolicy }),
         ...(patch.overrideNotes        !== undefined && { overrideNotes:        patch.overrideNotes ?? null }),
+        ...(touchesOverrideFields && { source: 'MANUAL' }),
       },
       include: {
         section: { select: { sectionId: true, sectionLabel: true, semesterNumber: true } },

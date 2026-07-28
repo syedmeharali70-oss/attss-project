@@ -507,8 +507,15 @@ export function buildPdf(
       // drawFooter) already calls .font('DejaVu') explicitly before any
       // .text() call — nothing in this file ever depended on PDFKit's
       // automatic default font being set.
+      // TypeScript note: pdfkit's bundled .d.ts types `font` as
+      // `string | undefined`, not including `null`, even though `null` is
+      // genuine, documented pdfkit runtime behavior (it's what disables the
+      // eager default-font load explained above). The `as any` below is
+      // scoped to only this options object — nowhere else in this file —
+      // and exists solely to bridge that types-vs-runtime mismatch; it does
+      // not change what's actually passed to PDFDocument at runtime.
       font: null,
-    });
+    } as any);
 
     // Register the Unicode font when the asset is present. If it isn't
     // (e.g. the .ttf was never deployed to this environment), register the

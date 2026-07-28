@@ -206,21 +206,67 @@ async function writeStagingRows(
 // ── TimetableEntry writes ──────────────────────────────────────────────────────
 
 /**
- * Write TimetableEntry rows row-by-row inside the transaction.
+ * Write TimetableEntry rows via a single bulk insert plus a single
+ * tuple-scoped follow-up read, instead of one create() per gene.
  *
- * Row-by-row (rather than createMany) is used because:
- *   1. It avoids the createManyAndReturn Prisma 5.14+ version dependency.
- *   2. P2002 conflicts can be handled cleanly per-row without ambiguity.
- *   3. At ≤1000 units, individual creates inside one transaction are fast
- *      enough for the synchronous /run endpoint.
+ * Previously this was a for-loop of individual tx.timetableEntry.create()
+ * calls — O(U) sequential DB round-trips inside the transaction, which is
+ * what caused P2028 "Transaction already closed" once U grew large enough
+ * that the round-trip total exceeded the transaction's timeout. This was a
+ * genuine performance bottleneck, not a correctness bug — the unconditional
+ * per-row design paid O(U) round-trips on every single run, not just when
+ * conflicts occurred.
  *
- * isOverride is pre-set to true for genes with hard violations from the fitness
- * function. If a DB P2002 fires anyway (unanticipated conflict), the row is
- * SKIPPED (cannot be written — the unique constraint prevents any duplicate),
- * and a ConstraintViolation is recorded without an entryId.
+ * Fixed shape: one createMany({ skipDuplicates: true }), then one findMany()
+ * to recover the entryIds createMany doesn't return. O(1) round-trips
+ * regardless of U.
  *
- * Returns Map<unitId, entryId> for ConstraintViolation FK linkage.
- * O(U) DB round-trips inside the transaction.
+ * createManyAndReturn() would remove the follow-up read entirely, but it is
+ * not an option here — verified against Prisma's own documentation and the
+ * 5.22.0 release notes that this is not a version gap: createManyAndReturn
+ * has never supported MySQL, only PostgreSQL, CockroachDB, and SQLite.
+ *
+ * Correctness of the follow-up read depends on no pre-existing
+ * TimetableEntry rows already existing for this session — true today under
+ * the current session-lifecycle rules (a session with committed entries
+ * cannot currently be rerun), but that is an invariant enforced elsewhere
+ * in the codebase, not by this function. Rather than silently trusting it
+ * forever, this function verifies it directly and fails loudly if it's
+ * ever violated: findFirst() checks for any existing row for this
+ * sessionId before inserting anything. If found, throws immediately with
+ * a clear error rather than silently mixing stale rows into the mapping
+ * below. A session reaching this state indicates a bug elsewhere
+ * (something reran a session that already has persisted results), and
+ * that bug should surface as an obvious failure, not as quietly wrong
+ * entryId assignments. With that precondition established, the follow-up
+ * read is scoped by sessionId alone — every row matching it genuinely
+ * belongs to this call, since nothing else can write TimetableEntry rows
+ * for this session concurrently (same transaction, CAS-exclusive claim).
+ *
+ * skipDuplicates is MySQL's INSERT IGNORE, which processes rows in the
+ * exact order given and skips later duplicates against earlier rows in the
+ * same statement — payloads are built in chromosome order, so "first gene
+ * wins" is preserved exactly as it was in the sequential version.
+ *
+ * Rows are matched back to genes by the FULL payload tuple rather than a
+ * guessed subset of fields — this doesn't need to know which exact fields
+ * the DB's unique constraint covers to be correct. If multiple genes
+ * produce the IDENTICAL full tuple, skipDuplicates only ever allows one
+ * row for that tuple to exist. The mapping is consume-once — Map<tupleKey,
+ * entryId[]> — so when several genes share a tuple, only the first of them
+ * (in chromosome order) shifts the available entryId and claims the row;
+ * every later gene with that same tuple finds an empty bucket and
+ * correctly gets entryId=null, identical to what a P2002 on that later
+ * gene would have produced under the previous row-by-row implementation.
+ *
+ * isOverride pre-flagging (hard violations from the fitness function) is
+ * unchanged. A gene whose row was skipped still has isOverride computed
+ * and still ends up with entryId=null in the returned map — the same
+ * outcome as before, just reached without paying for a per-row exception.
+ *
+ * Returns Map<unitId, entryId> for ConstraintViolation FK linkage — same
+ * contract as before; genes with no surviving row are simply absent from
+ * the map, exactly as they were when skipped via P2002.
  */
 async function writeTimetableEntries(
   tx:         TxClient,
@@ -231,6 +277,24 @@ async function writeTimetableEntries(
 ): Promise<Map<string, number>> {
   const { unitMap } = input.maps;
 
+  // Precondition: this session must have zero existing TimetableEntry rows.
+  // findFirst() rather than count() — existence is all that's needed, and
+  // this stops at the first match instead of scanning the whole table.
+  // If this ever fires, something reran a session that already has
+  // persisted results — a bug elsewhere, not something to silently work
+  // around here.
+  const existing = await tx.timetableEntry.findFirst({
+    where:  { sessionId },
+    select: { entryId: true },
+  });
+  if (existing) {
+    throw new Error(
+      `writeTimetableEntries: session #${sessionId} already contains ` +
+      `timetable entries (found entryId ${existing.entryId}). A session ` +
+      `with persisted results must not be rerun.`,
+    );
+  }
+
   // Pre-build the set of unitIds with hard violations for isOverride pre-flagging.
   const hardViolatingUnitIds = new Set<string>(
     violations
@@ -238,13 +302,31 @@ async function writeTimetableEntries(
       .map((v) => v.geneUnitId),
   );
 
-  const entryIdByUnitId = new Map<string, number>();
+  type EntryPayload = {
+    sessionId:  number;
+    sectionId:  number;
+    courseId:   number;
+    facultyId:  number;
+    roomId:     number;
+    slotId:     number;
+    entryType:  EntryType;
+    isOverride: boolean;
+  };
 
-  for (const gene of chromosome) {
+  // Build payloads in chromosome order, skipping genes with no resolvable
+  // unit exactly as the original loop's `if (!unit) continue;` did.
+  // geneIndices[j] and payloads[j] stay aligned (built together, same j),
+  // so iterating j later walks genes in the same order chromosome does.
+  const geneIndices: number[] = [];
+  const payloads:    EntryPayload[] = [];
+
+  for (let i = 0; i < chromosome.length; i++) {
+    const gene = chromosome[i];
     const unit = unitMap.get(gene.unitId);
     if (!unit) continue; // defensive — all unitIds are valid post-loader
 
-    const payload = {
+    geneIndices.push(i);
+    payloads.push({
       sessionId,
       sectionId:  unit.sectionId,
       courseId:   unit.courseId,
@@ -253,17 +335,68 @@ async function writeTimetableEntries(
       slotId:     gene.slotId,
       entryType:  unit.entryType,
       isOverride: hardViolatingUnitIds.has(gene.unitId),
-    };
+    });
+  }
 
-    try {
-      const entry = await tx.timetableEntry.create({ data: payload });
-      entryIdByUnitId.set(gene.unitId, entry.entryId);
-    } catch (err: unknown) {
-      if (!isPrismaKnownError(err) || err.code !== 'P2002') throw err;
-      // P2002: this gene's (sessionId, resource, slotId) triple already exists.
-      // Skip the row — it cannot be written. The conflict is recorded as a
-      // ConstraintViolation with entryId=null. entryIdByUnitId has no entry for this gene.
+  // Bulk insert. Conflicting rows are silently omitted rather than
+  // aborting the whole batch or throwing per row.
+  await tx.timetableEntry.createMany({
+    data:           payloads,
+    skipDuplicates: true,
+  });
+
+  // Follow-up read to recover entryIds. The precondition check above
+  // already guarantees no pre-existing rows for this session, and nothing
+  // else can write TimetableEntry rows for this session concurrently
+  // (same transaction, CAS-exclusive claim) — so every row matching
+  // sessionId here genuinely belongs to this createMany call. Scoping by
+  // sessionId alone is both correct and avoids an OR clause with one
+  // condition per payload, which would grow with chromosome size.
+  const insertedRows = await tx.timetableEntry.findMany({
+    where:  { sessionId },
+    select: {
+      entryId:   true,
+      sectionId: true,
+      courseId:  true,
+      facultyId: true,
+      roomId:    true,
+      slotId:    true,
+      entryType: true,
+    },
+  });
+
+  const tupleKey = (r: {
+    sectionId: number; courseId: number; facultyId: number;
+    roomId:    number; slotId:   number; entryType: EntryType;
+  }) => `${r.sectionId}:${r.courseId}:${r.facultyId}:${r.roomId}:${r.slotId}:${r.entryType}`;
+
+  // Consume-once: bucket of available entryIds per tuple. A tuple shared
+  // by multiple genes can only ever have one entry here (skipDuplicates
+  // guarantees at most one row per colliding tuple exists), so the FIRST
+  // gene (in chromosome order) to look up that tuple below claims it.
+  const entryIdsByTuple = new Map<string, number[]>();
+  for (const row of insertedRows) {
+    const key = tupleKey(row);
+    const bucket = entryIdsByTuple.get(key);
+    if (bucket) bucket.push(row.entryId);
+    else entryIdsByTuple.set(key, [row.entryId]);
+  }
+
+  const entryIdByUnitId = new Map<string, number>();
+
+  for (let j = 0; j < geneIndices.length; j++) {
+    const gene    = chromosome[geneIndices[j]];
+    const payload = payloads[j];
+    const bucket  = entryIdsByTuple.get(tupleKey(payload));
+
+    if (bucket && bucket.length > 0) {
+      entryIdByUnitId.set(gene.unitId, bucket.shift()!);
     }
+    // else: no surviving row for this gene's tuple — either it was the
+    // later of a colliding pair (skipDuplicates omitted it) or, for a
+    // constraint narrower than the full tuple, its own row specifically
+    // conflicted with a different gene's row. Either way, entryIdByUnitId
+    // has no entry for it — identical to a P2002-skip outcome before.
   }
 
   return entryIdByUnitId;
@@ -315,6 +448,7 @@ async function writeConstraintViolations(
       severity:      v.severity,
       violationType: v.violationType,
       description:   v.description,
+      geneSnapshot:  v.geneSnapshot ?? undefined,
     })),
   });
 }

@@ -30,6 +30,7 @@ export interface SessionSummary {
   softViolations:  number;
   generationCount: number | null;
   executionTimeMs: number | null;
+  validationWarningCount: number | null;
   term: {
     termId: number;
     label:  string;
@@ -108,7 +109,7 @@ export default function SessionSummaryCard({
 
       {/* Stats grid — only meaningful after a completed run */}
       {hasData ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
           {/* Fitness score */}
           <div className="p-4 rounded-xl border bg-[#F0F7FF] border-[#C8E0FF]">
             <div className="flex items-center gap-1.5 mb-1 text-[#3B96FF]">
@@ -143,6 +144,22 @@ export default function SessionSummaryCard({
             </div>
             <p className="text-[22px] font-bold text-amber-700">{session.softViolations}</p>
             <p className="text-[10px] text-gray-400 font-medium mt-0.5">violations</p>
+          </div>
+
+          {/* Validation warnings — from the pre-run validator, distinct from
+              the GA's own hard/soft violation counts above. Null when no
+              session_run audit entry exists for this session. */}
+          <div className={`p-4 rounded-xl border ${!session.validationWarningCount ? "bg-emerald-50 border-emerald-100" : "bg-amber-50 border-amber-100"}`}>
+            <div className={`flex items-center gap-1.5 mb-1 ${!session.validationWarningCount ? "text-emerald-600" : "text-amber-600"}`}>
+              {!session.validationWarningCount
+                ? <CheckCircle2  size={14} />
+                : <AlertTriangle size={14} />}
+              <span className="text-[10px] font-bold uppercase tracking-wider">Warnings</span>
+            </div>
+            <p className={`text-[22px] font-bold ${!session.validationWarningCount ? "text-emerald-700" : "text-amber-700"}`}>
+              {session.validationWarningCount ?? "—"}
+            </p>
+            <p className="text-[10px] text-gray-400 font-medium mt-0.5">validation</p>
           </div>
 
           {/* Generations */}

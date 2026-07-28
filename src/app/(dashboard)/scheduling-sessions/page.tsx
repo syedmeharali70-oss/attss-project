@@ -1,14 +1,15 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import SchedulingSessionFormModal from "@/components/scheduling-sessions/SchedulingSessionFormModal";
 import CloneSessionModal, {
   type SessionOption,
   type CloneResult,
 } from "@/app/(dashboard)/scheduling-sessions/CloneSessionModal";
 import {
-  BrainCircuit, Plus, Trash2, Edit, AlertCircle, RotateCcw, Copy, CheckCircle2,
-  Play, Loader2,
+  BrainCircuit, Plus, Trash2, Edit, AlertCircle, AlertTriangle, RotateCcw, Copy, CheckCircle2,
+  Play, Loader2, Eye,
 } from "lucide-react";
 import { apiFetch } from "@/lib/apiFetch";
 
@@ -30,6 +31,30 @@ interface SchedulingSession {
   term?: { termId: number; label: string; isCurrent: boolean };
   triggeredByUser?: { email: string };
 }
+
+// Mirrors src/lib/scheduler/planning/plannerTypes.ts — the run endpoint
+// returns this shape in `data.report` when a run is blocked (422).
+interface PlanningIssue {
+  severity:            "blocking" | "warning";
+  category:            "section" | "assignment" | "faculty" | "room" | "timeslot" | "rule";
+  message:             string;
+  suggestedAction:     string;
+  affectedEntityCount?: number;
+}
+
+interface PlanningReport {
+  summary: { canProceed: boolean; blockingCount: number; warningCount: number };
+  issues:  PlanningIssue[];
+}
+
+const CATEGORY_LABELS: Record<PlanningIssue["category"], string> = {
+  section:    "Sections",
+  assignment: "Assignments",
+  faculty:    "Faculty",
+  room:       "Rooms",
+  timeslot:   "Time Slots",
+  rule:       "Session Rules",
+};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -60,6 +85,7 @@ function formatDateTime(iso: string): string {
 // ── Page component ─────────────────────────────────────────────────────────────
 
 export default function SchedulingSessionsPage() {
+  const router = useRouter();
   const [sessions,        setSessions]        = useState<SchedulingSession[]>([]);
   const [loading,         setLoading]         = useState(true);
   const [fetchError,      setFetchError]      = useState<string | null>(null);
@@ -74,7 +100,11 @@ export default function SchedulingSessionsPage() {
 
   // Run state — tracks which session is currently being submitted to the GA
   const [runningSessionId, setRunningSessionId] = useState<number | null>(null);
-  const [runError,         setRunError]         = useState<{ id: number; message: string } | null>(null);
+  const [runReport,        setRunReport]        = useState<{
+    id:           number;
+    message?:     string;
+    report?:      PlanningReport;
+  } | null>(null);
 
   const fetchSessions = useCallback(async () => {
     setLoading(true);
@@ -139,7 +169,7 @@ export default function SchedulingSessionsPage() {
 
   const handleRun = async (s: SchedulingSession) => {
     setRunningSessionId(s.sessionId);
-    setRunError(null);
+    setRunReport(null);
     try {
       const res    = await apiFetch(
         `/api/scheduling-sessions/${s.sessionId}/run`,
@@ -147,18 +177,21 @@ export default function SchedulingSessionsPage() {
       );
       const result = await res.json();
       if (res.ok && result.success) {
-        // Refresh list — session will now show "completed" status with results
-        await fetchSessions();
+        // Always go straight to the results page on success — hard/soft
+        // violations and validation warnings are shown there instead of
+        // gating navigation here.
+        router.push(`/timetable-result/${s.sessionId}`);
       } else {
-        setRunError({
+        setRunReport({
           id:      s.sessionId,
           message: result.message ?? "Scheduler run failed.",
+          report:  result.data?.report,
         });
         // Refresh anyway — status may have been set to "failed" by the server
         await fetchSessions();
       }
     } catch {
-      setRunError({
+      setRunReport({
         id:      s.sessionId,
         message: "Network error — the scheduler may still be running. Refresh to check status.",
       });
@@ -213,7 +246,9 @@ export default function SchedulingSessionsPage() {
           <CheckCircle2 size={16} className="shrink-0 mt-0.5" />
           <span>
             Clone complete — {cloneSuccess.assignmentsCloned} assignment{cloneSuccess.assignmentsCloned !== 1 ? "s" : ""} copied
+            {cloneSuccess.assignmentsUpdated > 0 && `, ${cloneSuccess.assignmentsUpdated} updated`}
             {cloneSuccess.assignmentsSkipped > 0 && `, ${cloneSuccess.assignmentsSkipped} skipped (inactive entities)`}
+            {cloneSuccess.assignmentsSkippedManual > 0 && `, ${cloneSuccess.assignmentsSkippedManual} skipped (manually overridden)`}
             {cloneSuccess.constraintConfigsCloned > 0 && `, ${cloneSuccess.constraintConfigsCloned} constraint override${cloneSuccess.constraintConfigsCloned !== 1 ? "s" : ""} copied`}.
           </span>
         </div>
@@ -361,6 +396,17 @@ export default function SchedulingSessionsPage() {
                         </button>
                       )}
 
+                      {/* View Results: only completed sessions have a timetable to show */}
+                      {s.status === "completed" && (
+                        <button
+                          onClick={() => router.push(`/timetable-result/${s.sessionId}`)}
+                          className="p-1.5 rounded-lg text-gray-400 hover:bg-blue-50 hover:text-[#3B96FF] opacity-0 group-hover:opacity-100 transition-all"
+                          title="View results"
+                        >
+                          <Eye size={15} />
+                        </button>
+                      )}
+
                       {/* Delete: not available for running or published sessions */}
                       {s.status !== "running" && s.status !== "published" && (
                         <button
@@ -373,14 +419,68 @@ export default function SchedulingSessionsPage() {
                       )}
                     </td>
                   </tr>
-                  {/* Inline run error — shown below the row when the GA run fails */}
-                  {runError?.id === s.sessionId && (
+                  {/* Inline run report — shown below the row when a run is blocked, fails, or succeeds with warnings */}
+                  {runReport?.id === s.sessionId && (
                     <tr>
                       <td colSpan={7} className="px-4 pt-0 pb-3">
-                        <div className="flex items-start gap-2 p-2.5 rounded-lg bg-red-50 border border-red-100">
-                          <AlertCircle size={13} className="text-red-500 shrink-0 mt-0.5" />
-                          <span className="text-[11px] text-red-600 font-medium">{runError.message}</span>
-                        </div>
+                        {runReport.report ? (
+                          <div className="rounded-lg border border-red-100 bg-red-50/60 p-3 space-y-2.5">
+                            <div className="flex items-center gap-2 text-[11px] font-semibold text-red-700">
+                              <AlertCircle size={13} className="shrink-0" />
+                              {runReport.report.summary.blockingCount} blocking issue
+                              {runReport.report.summary.blockingCount !== 1 ? "s" : ""}
+                              {runReport.report.summary.warningCount > 0 &&
+                                `, ${runReport.report.summary.warningCount} warning${runReport.report.summary.warningCount !== 1 ? "s" : ""}`}
+                              {" "}— run refused
+                            </div>
+                            {Object.entries(
+                              runReport.report.issues.reduce<Record<string, PlanningIssue[]>>((acc, issue) => {
+                                (acc[issue.category] ??= []).push(issue);
+                                return acc;
+                              }, {}),
+                            ).map(([category, issues]) => (
+                              <div key={category}>
+                                <div className="text-[9px] font-semibold uppercase tracking-wide text-gray-500 mb-1">
+                                  {CATEGORY_LABELS[category as PlanningIssue["category"]] ?? category}
+                                </div>
+                                <div className="space-y-1">
+                                  {issues.map((issue, i) => (
+                                    <div
+                                      key={i}
+                                      className={`flex items-start gap-2 p-2 rounded-lg border ${
+                                        issue.severity === "blocking"
+                                          ? "bg-red-50 border-red-100"
+                                          : "bg-amber-50 border-amber-100"
+                                      }`}
+                                    >
+                                      {issue.severity === "blocking" ? (
+                                        <AlertCircle size={12} className="text-red-500 shrink-0 mt-0.5" />
+                                      ) : (
+                                        <AlertTriangle size={12} className="text-amber-500 shrink-0 mt-0.5" />
+                                      )}
+                                      <div>
+                                        <p
+                                          className={`text-[11px] font-medium ${
+                                            issue.severity === "blocking" ? "text-red-600" : "text-amber-700"
+                                          }`}
+                                        >
+                                          {issue.message}
+                                          {issue.affectedEntityCount != null && ` (Affected entities: ${issue.affectedEntityCount})`}
+                                        </p>
+                                        <p className="text-[10px] text-gray-500 mt-0.5">{issue.suggestedAction}</p>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="flex items-start gap-2 p-2.5 rounded-lg bg-red-50 border border-red-100">
+                            <AlertCircle size={13} className="text-red-500 shrink-0 mt-0.5" />
+                            <span className="text-[11px] text-red-600 font-medium">{runReport.message}</span>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   )}

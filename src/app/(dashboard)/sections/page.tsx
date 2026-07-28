@@ -1,8 +1,22 @@
 "use client";
 
+/**
+ * src/app/(dashboard)/sections/page.tsx
+ *
+ * Sections management page.
+ *
+ * Milestone 2 (Planning redesign) changes:
+ *   - Added a Term column showing which academic term each section
+ *     belongs to (or "No Term" for sections with no term set).
+ *
+ * Uses apiFetch (HttpOnly cookie auth) — the project's established
+ * standard since the Phase 2 auth migration.
+ */
+
 import React, { useState, useEffect, useCallback } from "react";
 import SectionFormModal from "@/components/sections/SectionFormModal";
 import { Layers, Plus, Trash2, Edit, AlertCircle } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 interface Section {
   sectionId:       number;
@@ -11,12 +25,14 @@ interface Section {
   sectionLabel:    string;
   enrollmentCount: number;
   shift:           "MORNING" | "EVENING";
+  termId:          number | null;   // NEW (Milestone 2)
   isActive:        boolean;
   curriculum?: {
     curriculumId: number;
     versionLabel: string;
     program?: { name: string; code: string; totalSemesters: number };
   };
+  term?: { termId: number; label: string; isCurrent: boolean } | null;  // NEW (Milestone 2)
   _count?: {
     timetableEntries:         number;
     sectionCourseAssignments: number;
@@ -35,27 +51,11 @@ export default function SectionsPage() {
   const [isModalOpen,     setIsModalOpen]     = useState(false);
   const [selectedSection, setSelectedSection] = useState<Section | null>(null);
 
-  const getAuthToken = () => {
-    if (typeof window === "undefined") return "";
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    return match ? match[2] : "";
-  };
-
   const fetchSections = useCallback(async () => {
     setLoading(true);
     setFetchError(null);
     try {
-      const token = getAuthToken();
-      const role  = localStorage.getItem("role") || "ADMIN";
-
-      const res = await fetch("/api/sections", {
-        headers: {
-          "Content-Type": "application/json",
-          Authorization:  `Bearer ${token}`,
-          "x-user-role":  role,
-        },
-      });
-
+      const res    = await apiFetch("/api/sections");
       const result = await res.json();
       if (result.success && Array.isArray(result.data)) {
         setSections(result.data);
@@ -78,17 +78,10 @@ export default function SectionsPage() {
 
   const toggleActive = async (section: Section) => {
     try {
-      const token = getAuthToken();
-      const role  = localStorage.getItem("role") || "ADMIN";
-
-      const res = await fetch(`/api/sections?id=${section.sectionId}`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization:  `Bearer ${token}`,
-          "x-user-role":  role,
-        },
-        body: JSON.stringify({ isActive: !section.isActive }),
+      const res = await apiFetch(`/api/sections?id=${section.sectionId}`, {
+        method:  "PUT",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ isActive: !section.isActive }),
       });
 
       const result = await res.json();
@@ -105,12 +98,8 @@ export default function SectionsPage() {
   const handleDelete = async (sectionId: number) => {
     if (!confirm("Delete this section? This cannot be undone.")) return;
     try {
-      const token = getAuthToken();
-      const role  = localStorage.getItem("role") || "ADMIN";
-
-      const res = await fetch(`/api/sections?id=${sectionId}`, {
-        method:  "DELETE",
-        headers: { Authorization: `Bearer ${token}`, "x-user-role": role },
+      const res = await apiFetch(`/api/sections?id=${sectionId}`, {
+        method: "DELETE",
       });
 
       const result = await res.json();
@@ -180,6 +169,7 @@ export default function SectionsPage() {
                 <tr className="border-b border-gray-100 bg-gray-50/70">
                   <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Section</th>
                   <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Curriculum</th>
+                  <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider">Term</th>
                   <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-center">Semester</th>
                   <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-center">Shift</th>
                   <th className="py-3 px-4 text-[11px] font-bold text-gray-400 uppercase tracking-wider text-center">Enrollment</th>
@@ -203,6 +193,24 @@ export default function SectionsPage() {
                       <span className="text-[11px] text-gray-400 font-normal">
                         {sec.curriculum?.program?.name ?? "—"}
                       </span>
+                    </td>
+                    {/* NEW (Milestone 2): Term column */}
+                    <td className="py-3.5 px-4">
+                      {sec.term ? (
+                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full inline-flex items-center gap-1
+                                         bg-[#EEF5FF] text-[#3B96FF] border border-[#DCEBFF]">
+                          {sec.term.label}
+                          {sec.term.isCurrent && (
+                            <span className="text-[9px] font-bold uppercase tracking-wide text-emerald-600">
+                              • Current
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-gray-400 italic">
+                          No Term
+                        </span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-center">
                       <span className="text-[12px] text-gray-700 font-bold bg-gray-50 border border-gray-100 px-2.5 py-0.5 rounded-lg inline-block">

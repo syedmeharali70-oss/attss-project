@@ -173,6 +173,7 @@ export async function POST(
           severity:      true,
           violationType: true,
           description:   true,
+          geneSnapshot:  true,
           createdAt:     true,
         },
       });
@@ -190,6 +191,7 @@ export async function POST(
             severity:      v.severity,
             violationType: v.violationType,
             description:   v.description,
+            geneSnapshot:  v.geneSnapshot ?? undefined,
             createdAt:     v.createdAt,    // preserve original creation timestamp
           })),
         });

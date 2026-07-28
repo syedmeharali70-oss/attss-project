@@ -15,6 +15,26 @@
  * The target session MUST already exist before calling this endpoint.
  * This endpoint never creates sessions; it only populates an existing one.
  *
+ * ── Milestone 7 (Planning redesign): upsert semantics ───────────────────────
+ * Previously this endpoint was insert-only and REQUIRED the target session
+ * to have zero existing assignments before cloning could proceed at all
+ * (a hard 409 otherwise). That precondition made this endpoint effectively
+ * unusable after Milestone 4: a "pending" target session now commonly
+ * already has AUTO-generated assignment rows populated automatically, so
+ * almost every realistic clone attempt would have hit that guard.
+ *
+ * The empty-target precondition is removed. Cloning now upserts against
+ * whatever already exists in the target, one row at a time, using the
+ * existing @@unique([sessionId, sectionId, courseId]) key:
+ *   - If no row exists at that (section, course) key: INSERT, source='COPY'.
+ *   - If a row exists and its source is 'MANUAL': SKIP — never overwritten,
+ *     never downgraded back to 'COPY'. An admin's manual edit is permanent
+ *     until they change it themselves.
+ *   - If a row exists and its source is 'AUTO' or 'COPY': UPDATE it with the
+ *     cloned values, source='COPY'. Neither AUTO nor COPY represents a
+ *     deliberate admin decision, so refreshing them from the clone source
+ *     is safe.
+ *
  * ── Source session status rules ───────────────────────────────────────────────
  * Allowed source statuses: pending, completed, failed, published.
  * Blocked: running — the scheduler is actively reading and potentially
@@ -44,7 +64,8 @@
  * Global templates (sessionId IS NULL) are excluded — they already apply
  * to every session automatically via the scheduler loader's two-pass resolution.
  * Cloning them would silently shadow the global with an identical session-specific
- * copy, defeating the purpose of global templates.
+ * copy, defeating the purpose of global templates. This part is unchanged by
+ * Milestone 7 — constraint configs have no MANUAL/AUTO/COPY provenance concept.
  *
  * ── Authorization ─────────────────────────────────────────────────────────────
  * ADMIN only. Covered by the existing '/api/scheduling-sessions': ['ADMIN']
@@ -146,29 +167,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
-    // ── 7. Guard against double-clone (target must be empty) ──────────────
-    // Only checked when assignments are being cloned — config-only clones
-    // on a session that already has assignments are intentional.
-    if (cloneAssignments) {
-      const existingCount = await prisma.sectionCourseAssignment.count({
-        where: { sessionId: targetSessionId },
-      });
-      if (existingCount > 0) {
-        return NextResponse.json(
-          {
-            success: false,
-            message: `Target session #${targetSessionId} already has ${existingCount} ` +
-                     'assignment(s). Clear them before cloning to prevent duplicates.',
-          },
-          { status: 409 },
-        );
-      }
-    }
-
-    // ── 8. Execute clone in a single transaction ──────────────────────────
+    // ── 7. Execute clone in a single transaction ──────────────────────────
+    // Milestone 7: the previous "target must be empty" guard has been
+    // removed — see file header. Upsert semantics below make it safe (and
+    // necessary) to clone into a target that already has assignments.
     const result = await prisma.$transaction(async (tx) => {
       let assignmentsCloned       = 0;
+      let assignmentsUpdated      = 0;
       let assignmentsSkipped      = 0;
+      let assignmentsSkippedManual = 0;
       let constraintConfigsCloned = 0;
 
       // ── Assignment cloning ─────────────────────────────────────────────
@@ -277,11 +284,35 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             expertise.map((e) => `${e.facultyId}:${e.courseId}`),
           );
 
-          // Step 5: Apply active-entity filtering rules to each assignment.
-          const validAssignments: Array<{
+          // Step 4B (Milestone 7): load existing target assignments, keyed
+          // by (sectionId, courseId), so each valid source row can be
+          // routed to insert / update / skip-manual below. One query,
+          // reused for every row — no N+1.
+          const existingTargetAssignments = await tx.sectionCourseAssignment.findMany({
+            where:  { sessionId: targetSessionId },
+            select: { assignmentId: true, sectionId: true, courseId: true, source: true },
+          });
+          const existingByKey = new Map(
+            existingTargetAssignments.map((a) => [`${a.sectionId}:${a.courseId}`, a]),
+          );
+
+          // Step 5: Apply active-entity filtering rules to each assignment,
+          // then route each surviving row to insert / update / skip-manual.
+          const toInsert: Array<{
             sessionId:             number;
             sectionId:             number;
             courseId:              number;
+            facultyId:             number | null;
+            roomId:                number | null;
+            isElective:            boolean;
+            isRepeat:              boolean;
+            respectsFacultyPolicy: boolean;
+            overrideNotes:         string | null;
+            source:                'COPY';
+          }> = [];
+
+          const toUpdate: Array<{
+            assignmentId:          number;
             facultyId:             number | null;
             roomId:                number | null;
             isElective:            boolean;
@@ -331,7 +362,30 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
               }
             }
 
-            validAssignments.push({
+            // ── Route: insert / update / skip-manual (Milestone 7) ────────
+            const existingTarget = existingByKey.get(`${a.sectionId}:${a.courseId}`);
+
+            if (existingTarget && existingTarget.source === 'MANUAL') {
+              // Never overwritten, never downgraded back to COPY.
+              assignmentsSkippedManual++;
+              continue;
+            }
+
+            if (existingTarget) {
+              // Existing row is AUTO or COPY — safe to refresh.
+              toUpdate.push({
+                assignmentId:          existingTarget.assignmentId,
+                facultyId:             resolvedFacultyId,
+                roomId:                resolvedRoomId,
+                isElective:            a.isElective,
+                isRepeat:              a.isRepeat,
+                respectsFacultyPolicy: a.respectsFacultyPolicy,
+                overrideNotes:         a.overrideNotes,
+              });
+              continue;
+            }
+
+            toInsert.push({
               sessionId:             targetSessionId,
               sectionId:             a.sectionId,
               courseId:              a.courseId,
@@ -341,23 +395,40 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
               isRepeat:              a.isRepeat,
               respectsFacultyPolicy: a.respectsFacultyPolicy,
               overrideNotes:         a.overrideNotes,
+              source:                'COPY',
             });
           }
 
-          // Step 6: Bulk-insert valid assignments.
-          // skipDuplicates is a safety net against any theoretical race on the
-          // @@unique([sessionId, sectionId, courseId]) constraint — the
-          // precondition check (target must be empty) makes duplicates impossible
-          // in normal flow.
-          if (validAssignments.length > 0) {
+          // Step 6a: Bulk-insert new rows.
+          // skipDuplicates is a safety net against any theoretical race on
+          // the @@unique([sessionId, sectionId, courseId]) constraint
+          // between the existingByKey read above and this insert.
+          if (toInsert.length > 0) {
             const inserted = await tx.sectionCourseAssignment.createMany({
-              data:           validAssignments,
+              data:           toInsert,
               skipDuplicates: true,
             });
-            assignmentsCloned   = inserted.count;
+            assignmentsCloned = inserted.count;
           }
 
-          assignmentsSkipped = sourceAssignments.length - validAssignments.length;
+          // Step 6b: Update existing AUTO/COPY rows individually — each
+          // row has different cloned values, so this cannot be a single
+          // bulk call the way the insert path can.
+          for (const u of toUpdate) {
+            await tx.sectionCourseAssignment.update({
+              where: { assignmentId: u.assignmentId },
+              data: {
+                facultyId:             u.facultyId,
+                roomId:                u.roomId,
+                isElective:            u.isElective,
+                isRepeat:              u.isRepeat,
+                respectsFacultyPolicy: u.respectsFacultyPolicy,
+                overrideNotes:         u.overrideNotes,
+                source:                'COPY',
+              },
+            });
+          }
+          assignmentsUpdated = toUpdate.length;
         }
       }
 
@@ -392,7 +463,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         }
       }
 
-      return { assignmentsCloned, assignmentsSkipped, constraintConfigsCloned };
+      return {
+        assignmentsCloned,
+        assignmentsUpdated,
+        assignmentsSkipped,
+        assignmentsSkippedManual,
+        constraintConfigsCloned,
+      };
     });
 
     // Best-effort audit write — after the primary transaction commits.
@@ -410,9 +487,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       success: true,
       data: {
         targetSessionId,
-        assignmentsCloned:       result.assignmentsCloned,
-        assignmentsSkipped:      result.assignmentsSkipped,
-        constraintConfigsCloned: result.constraintConfigsCloned,
+        assignmentsCloned:        result.assignmentsCloned,
+        assignmentsUpdated:       result.assignmentsUpdated,
+        assignmentsSkipped:       result.assignmentsSkipped,
+        assignmentsSkippedManual: result.assignmentsSkippedManual,
+        constraintConfigsCloned:  result.constraintConfigsCloned,
       },
     });
 

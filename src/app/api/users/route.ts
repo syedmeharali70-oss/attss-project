@@ -17,6 +17,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
 import { createErrorResponse }       from '@/lib/auth';
+import type { Role }                 from '@prisma/client';
 
 export async function GET(request: NextRequest): Promise<NextResponse> {
   // ── Auth ──────────────────────────────────────────────────────────────────
@@ -36,14 +37,18 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
     // ── Build Prisma where clause ──────────────────────────────────────────
     const where: {
-      role?:     string;
+      role?:     Role;
       isActive?: boolean;
       OR?: { name: { contains: string }; email?: undefined }[] |
            { email: { contains: string }; name?: undefined }[];
     } = {};
 
     if (roleFilter && ['admin', 'faculty', 'student'].includes(roleFilter)) {
-      where.role = roleFilter;
+      // roleFilter is validated above to be exactly one of the three Role
+      // enum values (the enum itself is lowercase — 'admin' | 'faculty' |
+      // 'student' — so the runtime value here was always correct; only the
+      // where clause's own type annotation was wrong, hence the cast).
+      where.role = roleFilter as Role;
     }
 
     if (statusFilter === 'active')   where.isActive = true;

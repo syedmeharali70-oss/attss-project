@@ -3,13 +3,14 @@ import { prisma } from '@/lib/prisma';
 import { sectionSchema, sectionUpdateSchema, formatZodErrors } from '@/lib/validation';
 
 // GET /api/sections
-// Optional: ?curriculumId=1  ?semesterNumber=3  ?isActive=true
+// Optional: ?curriculumId=1  ?semesterNumber=3  ?isActive=true  ?termId=2
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
-    const curriculumIdParam  = searchParams.get('curriculumId');
+    const curriculumIdParam   = searchParams.get('curriculumId');
     const semesterNumberParam = searchParams.get('semesterNumber');
     const isActive            = searchParams.get('isActive');
+    const termIdParam         = searchParams.get('termId'); // NEW (Milestone 2)
 
     let validCurriculumId: number | null = null;
     if (curriculumIdParam !== null) {
@@ -35,10 +36,30 @@ export async function GET(request: NextRequest) {
       validSemesterNumber = parsed;
     }
 
+    // NEW (Milestone 2): optional termId filter — accepts a literal "null"
+    // to explicitly find unscoped/legacy sections (termId IS NULL), since
+    // that's a meaningfully different query than "no filter applied".
+    let termIdFilter: number | null | undefined = undefined;
+    if (termIdParam !== null) {
+      if (termIdParam === 'null') {
+        termIdFilter = null;
+      } else {
+        const parsed = parseInt(termIdParam, 10);
+        if (isNaN(parsed) || parsed <= 0) {
+          return NextResponse.json(
+            { success: false, message: 'termId must be a positive integer or the literal "null"' },
+            { status: 400 }
+          );
+        }
+        termIdFilter = parsed;
+      }
+    }
+
     const where: Record<string, unknown> = {};
-    if (validCurriculumId !== null)  where.curriculumId  = validCurriculumId;
+    if (validCurriculumId !== null)   where.curriculumId   = validCurriculumId;
     if (validSemesterNumber !== null) where.semesterNumber = validSemesterNumber;
-    if (isActive !== null)           where.isActive       = isActive === 'true';
+    if (isActive !== null)            where.isActive       = isActive === 'true';
+    if (termIdFilter !== undefined)   where.termId         = termIdFilter;
 
     const sections = await prisma.section.findMany({
       where,
@@ -54,6 +75,11 @@ export async function GET(request: NextRequest) {
             versionLabel: true,
             program: { select: { programId: true, name: true, code: true } },
           },
+        },
+        // NEW (Milestone 2): surface the term so the sections list can
+        // display which term each section belongs to.
+        term: {
+          select: { termId: true, label: true, isCurrent: true },
         },
         _count: {
           select: {
@@ -117,6 +143,23 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // NEW (Milestone 2): if a termId was provided, verify it exists.
+    // Fails clearly rather than silently creating a section with a
+    // dangling reference that would only surface as a confusing
+    // Prisma error.
+    if (data.termId != null) {
+      const term = await prisma.academicTerm.findUnique({
+        where: { termId: data.termId },
+        select: { termId: true },
+      });
+      if (!term) {
+        return NextResponse.json(
+          { success: false, message: `Academic term #${data.termId} not found` },
+          { status: 404 }
+        );
+      }
+    }
+
     // Composite uniqueness: [curriculumId, semesterNumber, sectionLabel]
     const existing = await prisma.section.findFirst({
       where: {
@@ -143,6 +186,7 @@ export async function POST(request: NextRequest) {
           sectionLabel:   data.sectionLabel,
           enrollmentCount: data.enrollmentCount,
           shift:           data.shift,
+          termId:          data.termId ?? null, // NEW (Milestone 2)
         },
         include: {
           curriculum: {
@@ -151,6 +195,9 @@ export async function POST(request: NextRequest) {
               versionLabel: true,
               program: { select: { programId: true, name: true, code: true } },
             },
+          },
+          term: {
+            select: { termId: true, label: true, isCurrent: true },
           },
         },
       });
@@ -215,9 +262,9 @@ export async function PUT(request: NextRequest) {
     const data = validation.data;
 
     // Resolve effective values after patch for cross-field checks
-    const targetCurriculumId  = data.curriculumId  ?? existing.curriculumId;
+    const targetCurriculumId   = data.curriculumId   ?? existing.curriculumId;
     const targetSemesterNumber = data.semesterNumber ?? existing.semesterNumber;
-    const targetSectionLabel  = data.sectionLabel  ?? existing.sectionLabel;
+    const targetSectionLabel   = data.sectionLabel   ?? existing.sectionLabel;
 
     // If curriculumId is changing, verify the new curriculum exists and
     // re-validate semesterNumber against the new program's totalSemesters
@@ -259,11 +306,25 @@ export async function PUT(request: NextRequest) {
       }
     }
 
+    // NEW (Milestone 2): if termId is being changed, verify the new term exists.
+    if (data.termId !== undefined && data.termId !== null && data.termId !== existing.termId) {
+      const term = await prisma.academicTerm.findUnique({
+        where: { termId: data.termId },
+        select: { termId: true },
+      });
+      if (!term) {
+        return NextResponse.json(
+          { success: false, message: `Academic term #${data.termId} not found` },
+          { status: 404 }
+        );
+      }
+    }
+
     // Composite uniqueness check if any of the three PK-equivalent fields changed
     if (
-      data.curriculumId  !== undefined ||
+      data.curriculumId   !== undefined ||
       data.semesterNumber !== undefined ||
-      data.sectionLabel  !== undefined
+      data.sectionLabel   !== undefined
     ) {
       const duplicate = await prisma.section.findFirst({
         where: {
@@ -293,6 +354,7 @@ export async function PUT(request: NextRequest) {
           ...(data.sectionLabel   !== undefined && { sectionLabel:   data.sectionLabel }),
           ...(data.enrollmentCount !== undefined && { enrollmentCount: data.enrollmentCount }),
           ...(data.shift          !== undefined && { shift:          data.shift }),
+          ...(data.termId         !== undefined && { termId:         data.termId }), // NEW (Milestone 2)
           ...(data.isActive       !== undefined && { isActive:       data.isActive }),
         },
         include: {
@@ -302,6 +364,9 @@ export async function PUT(request: NextRequest) {
               versionLabel: true,
               program: { select: { programId: true, name: true, code: true } },
             },
+          },
+          term: {
+            select: { termId: true, label: true, isCurrent: true },
           },
         },
       });

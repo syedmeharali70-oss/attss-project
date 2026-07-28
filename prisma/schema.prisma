@@ -128,6 +128,33 @@ enum EditType {
   rollback      // written by POST  /api/timetable-versions/[versionId]/rollback
 }
 
+// ── NEW (Planning redesign, Milestone 1) ─────────────────────
+// Provenance of a SectionCourseAssignment row.
+//   AUTO    — derived from CurriculumCourse by assignmentGenerator; never
+//             hand-picked. Safe for the generator to leave alone or ignore
+//             on future runs (never overwritten, only ever supplemented).
+//   MANUAL  — admin-created via the UI, OR any row whose facultyId/roomId/
+//             overrideNotes was edited by an admin (one-way transition
+//             target; a row never moves back to AUTO once MANUAL).
+//   IMPORT  — reserved for a future bulk-import feature. Not produced by
+//             any code path yet.
+//   COPY    — inherited from another session via "Clone Into". Behaves
+//             like AUTO for regeneration purposes (freely supplemented)
+//             but is provenance-distinct for reporting ("X% reused from
+//             a prior term" vs. "X% freshly planned").
+//   AI      — reserved for a future AI-assisted suggestion feature. Not
+//             produced by any code path yet.
+// All pre-existing rows are backfilled to MANUAL (see migration) because
+// every row created before this redesign was hand-entered through the
+// current UI — no generator has ever existed until this milestone.
+enum AssignmentSource {
+  AUTO
+  MANUAL
+  IMPORT
+  COPY
+  AI
+}
+
 // ============================================================
 // 1. USER  ── MODIFIED (change 1) ───────────────────────────
 //  Added: name field
@@ -461,10 +488,18 @@ model Section {
   sectionLabel    String   @map("section_label") @db.VarChar(10)
   enrollmentCount Int      @default(0) @map("enrollment_count") @db.SmallInt
   shift           Shift    @default(MORNING)
+  // ── NEW (Planning redesign, Milestone 1) ──────────────────
+  // Nullable so existing rows remain valid (termId = null = legacy/
+  // unscoped). New sections should always set this going forward —
+  // it is the only schema-level way to answer "which sections belong
+  // to this scheduling session's term" without relying on "all active
+  // sections", which breaks the moment two terms run concurrently.
+  termId          Int?     @map("term_id")
   isActive        Boolean  @default(true) @map("is_active")
   createdAt       DateTime @default(now()) @map("created_at")
 
   curriculum               Curriculum               @relation(fields: [curriculumId], references: [curriculumId])
+  term                     AcademicTerm?             @relation(fields: [termId], references: [termId])
   timetableEntries         TimetableEntry[]
   timetableStaging         TimetableStaging[]
   sectionCourseAssignments SectionCourseAssignment[]
@@ -472,6 +507,7 @@ model Section {
 
   @@unique([curriculumId, semesterNumber, sectionLabel], map: "uq_section")
   @@index([curriculumId, semesterNumber], map: "ix_section_semester")
+  @@index([termId], map: "ix_section_term")
   @@map("sections")
 }
 
@@ -531,6 +567,7 @@ model AcademicTerm {
   publishedTimetables PublishedTimetable[]
   timetableVersions   TimetableVersion[]
   auditLogs           AuditLog[]
+  sections            Section[]              // NEW (Planning redesign, Milestone 1)
 
   @@map("academic_terms")
 }
@@ -605,6 +642,15 @@ model SectionCourseAssignment {
   isRepeat            Boolean  @default(false) @map("is_repeat")
   respectsFacultyPolicy Boolean @default(true) @map("respects_faculty_policy")
   overrideNotes       String?  @map("override_notes") @db.VarChar(255)
+  // ── NEW (Planning redesign, Milestone 1) ──────────────────
+  // Provenance of this row — see enum AssignmentSource for full semantics.
+  // Existing rows are backfilled to MANUAL by the migration (every row
+  // predating this milestone was hand-entered; no generator existed
+  // before now). This is a one-way field: AUTO/COPY → MANUAL happens
+  // automatically the instant an admin edits facultyId/roomId/
+  // overrideNotes (enforced at the API layer, Milestone 7) — it never
+  // moves back.
+  source              AssignmentSource @default(MANUAL) @map("source")
   createdAt           DateTime @default(now()) @map("created_at")
 
   session SchedulingSession @relation(fields: [sessionId], references: [sessionId])
@@ -696,6 +742,14 @@ model ConstraintViolation {
   severity      ViolationSeverity
   violationType String            @map("violation_type") @db.VarChar(80)
   description   String?           @db.Text
+  // Snapshot of the conflicting gene's placement (sectionId, courseId,
+  // facultyId, roomId, slotId, entryType), captured at violation-detection
+  // time. Populated for every violation checkDoubleBookings() produces,
+  // regardless of whether entryId ends up null — lets the UI show full
+  // details for a gene whose TimetableEntry write was skipped by a DB
+  // unique constraint (e.g. uq_faculty_slot), where entry below is null.
+  // IDs only, not resolved names — resolution happens at read time.
+  geneSnapshot  Json?             @map("gene_snapshot")
   createdAt     DateTime          @default(now()) @map("created_at")
 
   session SchedulingSession @relation(fields: [sessionId], references: [sessionId])
@@ -742,6 +796,7 @@ model ConstraintViolationArchive {
   severity      ViolationSeverity
   violationType String            @map("violation_type") @db.VarChar(80)
   description   String?           @db.Text
+  geneSnapshot  Json?             @map("gene_snapshot")
   createdAt     DateTime          @map("created_at")
   archivedAt    DateTime          @default(now()) @map("archived_at")
 
@@ -907,7 +962,7 @@ model TimetableVersionEntry {
 //   'timetable_version'   — TimetableVersion (rollback, version_created)
 //
 // Action values:
-//   'manual_edit' | 'swap' | 'rollback' | 'session_run' |
+//   'manual_edit' | 'swap' | 'rollback' | 'session_run' | 'session_dry_run' |
 //   'publish' | 'clone' | 'version_created'
 // ============================================================
 

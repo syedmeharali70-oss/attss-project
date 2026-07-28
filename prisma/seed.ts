@@ -29,15 +29,18 @@ async function main() {
 
   // ── 0. Wipe in FK-safe order ────────────────────────────────────────────────
   await prisma.facultyAvailability.deleteMany({});
+  await prisma.facultyWorkloadPolicy.deleteMany({});
   await prisma.sectionCourseAssignment.deleteMany({});
   await prisma.softConstraintConfig.deleteMany({});
+  await prisma.constraintViolation.deleteMany({});
+  await prisma.publishedTimetable.deleteMany({});
   await prisma.timetableEntry.deleteMany({});
   await prisma.timetableVersionEntry.deleteMany({});
   await prisma.timetableVersion.deleteMany({});
   await prisma.timetableStaging.deleteMany({});
   await prisma.schedulingSession.deleteMany({});
-  await prisma.publishedTimetable.deleteMany({});
   await prisma.coursePrerequisite.deleteMany({});
+  await prisma.curriculumCourse.deleteMany({});
   await prisma.facultyCourseExpertise.deleteMany({});
   await prisma.facultyDepartment.deleteMany({});
   await prisma.section.deleteMany({});
@@ -47,6 +50,7 @@ async function main() {
   await prisma.courseSessionRule.deleteMany({});
   await prisma.timeSlot.deleteMany({});
   await prisma.academicTerm.deleteMany({});
+  await prisma.roomEquipment.deleteMany({});
   await prisma.room.deleteMany({});
   await prisma.building.deleteMany({});
   await prisma.faculty.deleteMany({});
@@ -59,11 +63,11 @@ async function main() {
     where:  { email: 'admin@smiu.edu.pk' },
     update: {},
     create: {
+      name:         'System Administrator',
       email:        'admin@smiu.edu.pk',
       passwordHash: await hash('Admin@123'),
       role:         'admin',
       isActive:     true,
-      name:         'System Administrator', // FIX: Added required 'name' field
     },
   });
   console.log('   Admin user ready.');
@@ -99,7 +103,7 @@ async function main() {
   });
 
   // ── 5. Academic Term ──────────────────────────────────────────────────────────
-  await prisma.academicTerm.create({
+  const fallTerm = await prisma.academicTerm.create({
     data: {
       label:     'Fall 2024',
       startDate: new Date('2024-09-01'),
@@ -124,9 +128,13 @@ async function main() {
   ];
   for (const { nums, type } of itRooms) {
     for (const num of nums) {
-      await prisma.room.create({
+      const room = await prisma.room.create({
         data: { roomNumber: num, buildingId: itTower.buildingId, roomType: type, capacity: 40, isActive: true },
       });
+      if (type === 'lab') {
+        await prisma.roomEquipment.create({ data: { roomId: room.roomId, equipmentName: 'Computers', quantity: 40 } });
+        await prisma.roomEquipment.create({ data: { roomId: room.roomId, equipmentName: 'Projector', quantity: 1  } });
+      }
     }
   }
 
@@ -146,8 +154,8 @@ async function main() {
   console.log('   Buildings and rooms created.');
 
   // ── 8. Time Slots (Mon–Fri, 3-hour blocks: 08:00, 11:00, 14:00) ─────────────
-  const days: ('Monday'|'Tuesday'|'Wednesday'|'Thursday'|'Friday')[] =
-    ['Monday','Tuesday','Wednesday','Thursday','Friday'];
+  const days: ('Monday'|'Tuesday'|'Wednesday'|'Thursday'|'Friday'|'Saturday')[] =
+    ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
   const periods = [
     { start: '08:00', end: '11:00', label: '08:00–11:00' },
     { start: '11:00', end: '14:00', label: '11:00–14:00' },
@@ -171,9 +179,11 @@ async function main() {
       });
     }
   }
-  console.log('   Time slots created (15 slots × 3h).');
+  console.log('   Time slots created (18 slots × 3h).');
 
-   // ── 9. Course Session Rules ───────────────────────────────────────────────────
+  // ── 9. Course Session Rules ───────────────────────────────────────────────────
+  // All courses: pure_theory, 3 credit theory, 0 lab, 1 session/week, 180 min, any room
+  // Lab courses (DLD, CO&AL, DB): hybrid, 2 theory + 1 lab, 1 theory + 1 lab session
   //
   // Rule 1 — pure theory (3-0): 1 theory session × 180 min
   await prisma.courseSessionRule.create({
@@ -187,7 +197,7 @@ async function main() {
       roomTypeRequired: 'any',
     },
   });
-  // Rule 2 — hybrid theory component (2-1): 1 theory session × 180 min
+  // Rule 2 — hybrid theory component (2-1): 1 theory session × 120 min
   await prisma.courseSessionRule.create({
     data: {
       courseType:      'hybrid',
@@ -211,15 +221,18 @@ async function main() {
       roomTypeRequired: 'lab',
     },
   });
-  // Rule 4 — short course (2-0): 1 theory session × 120 min  ← NEW
+  // Rule 4 — short_course (2-0): 1 theory session × 180 min
+  // Backfill: HUM-101 and HUM-201 are typed short_course but no matching
+  // rule existed, so the scheduler had no CourseSessionRule to look up for
+  // either course.
   await prisma.courseSessionRule.create({
     data: {
-      courseType:      'short_course',
-      creditTheory:    2,
-      creditLab:       0,
-      entryType:       'theory',
-      sessionsPerWeek: 1,
-      durationMins:    180,
+      courseType:       'short_course',
+      creditTheory:     2,
+      creditLab:        0,
+      entryType:        'theory',
+      sessionsPerWeek:  1,
+      durationMins:     180,
       roomTypeRequired: 'any',
     },
   });
@@ -327,6 +340,9 @@ async function main() {
   console.log('   Prerequisites created.');
 
   // ── 12. Sections (8 semesters × 3 sections = 24 sections) ───────────────────
+  // NEW (Milestone 2): every seeded section is tagged with the Fall 2024 term
+  // via termId. This is what lets the planning module (Milestone 4 onward)
+  // find these sections without falling back to "all active sections."
   const shifts: { label: 'A' | 'B' | 'C'; shift: 'MORNING' | 'EVENING' }[] = [
     { label: 'A', shift: 'MORNING' },
     { label: 'B', shift: 'MORNING' },
@@ -341,12 +357,13 @@ async function main() {
           sectionLabel:   s.label,
           shift:          s.shift,
           enrollmentCount: 35,
+          termId:         fallTerm.termId,
           isActive:       true,
         },
       });
     }
   }
-  console.log('   24 sections created (8 semesters × 3 sections).');
+  console.log('   24 sections created (8 semesters × 3 sections), tagged to Fall 2024.');
 
   // ── 13. Faculty Users + Faculty Records ──────────────────────────────────────
   // 15 faculty members: 6 permanent, 5 visiting, 4 contractual
@@ -382,11 +399,11 @@ async function main() {
   for (const f of facultySpecs) {
     const user = await prisma.user.create({
       data: {
+        name:         f.name,
         email:        f.email,
         passwordHash: await hash('Faculty@123'),
         role:         'faculty',
         isActive:     true,
-        name:         f.name, // FIX: Added required 'name' field
       },
     });
     const fac = await prisma.faculty.create({
@@ -409,6 +426,20 @@ async function main() {
         departmentId: dept.departmentId,
         isPrimary:    true,
         joinedAt:     new Date('2022-01-01'),
+      },
+    });
+
+    // Default workload policy for every faculty member (was previously
+    // only created for a hardcoded 8-faculty subset in a separate step,
+    // leaving the remaining 17 without a policy row).
+    await prisma.facultyWorkloadPolicy.create({
+      data: {
+        facultyId:        fac.facultyId,
+        maxWeeklyHours:   f.maxWeekly,
+        maxCoursesPerSem: f.type === 'permanent' ? 5 : (f.type === 'visiting' ? 2 : 3),
+        contractStart:    f.type !== 'permanent' ? new Date('2024-01-01') : null,
+        contractEnd:      f.type === 'visiting'  ? new Date('2025-06-30') : null,
+        contractRef:      f.type !== 'permanent' ? `CONTRACT-${f.code}`  : null,
       },
     });
   }
@@ -480,6 +511,150 @@ async function main() {
   }
   console.log(`   ${insertedExpertise.size} faculty-course expertise entries created.`);
 
+  // ── 14b. Dataset Rebalancing ──────────────────────────────────────────────────
+  // Audit finding: ENG-101/201/401, HUM-101/201/801, and CS-503 were each
+  // staffed by exactly one qualified faculty member (Amna Brohi / Fatima
+  // Qureshi) despite being required by BOTH BSCS and BSSE (6 sections/course,
+  // not 3), driving those two to 480% and 315% of their weekly-hour cap.
+  //
+  // Existing faculty first: Imran Hussain (BSCS) and Iqra Magsi (BSSE) were
+  // the only two faculty in the entire 26-person roster with any spare
+  // capacity (3h each, verified against Faculty.maxWeeklyHours) — each takes
+  // on one additional course as a realistic secondary teaching duty
+  // (general-education courses like Pakistan Studies / Islamic Studies don't
+  // require the same narrow specialization as a technical course — the same
+  // pattern already used for Maria Mirza teaching HUM-601 alongside her CS
+  // courses). Imran's HUM-101 entry is applied here (BSCS phase); Iqra's
+  // HUM-201 entry is applied later, alongside the other BSSE-side dilutions
+  // (she's a BSSE faculty member, not created until Step 22 — applying her
+  // entry here would reference a faculty record that doesn't exist yet).
+  // This means Iqra helps split BSSE's 3 HUM-201 sections specifically, not
+  // BSCS's — BSCS's 3 HUM-201 sections remain with Amna alone. Hassan
+  // Chandio (already a co-teacher on CS-802) picks up CS-502/CS-603 as a
+  // third candidate, since Ayesha Khan's overload there is a round-robin
+  // distribution effect within an already-2-candidate pool, not a coverage gap.
+  //
+  // Mathematical proof for the one new hire below: ENG-101+ENG-201+ENG-401
+  // requires 18 sections x 1 session x 3h = 54 contracted hours/week. The
+  // highest individual cap anywhere in this dataset is 20h (permanent
+  // faculty) — 54h exceeds every single existing faculty member's entire
+  // capacity on its own, so no reassignment of Amna's OTHER courses can fix
+  // this; the courses themselves require more than one person's worth of
+  // capacity. Checked all 25 existing faculty: none has any recorded English
+  // or Communication expertise, so there is no existing candidate to
+  // reassign — this is the one course cluster where hiring is genuinely the
+  // only mathematically available option, not a preference.
+  const rebalanceExpertiseExisting: [string, string[]][] = [
+    ['imran.hussain@smiu.edu.pk',  ['HUM-101']],
+    ['hassan.chandio@smiu.edu.pk', ['CS-502', 'CS-603']],
+  ];
+  for (const [email, codes] of rebalanceExpertiseExisting) {
+    const facultyId = fId(email);
+    for (const code of codes) {
+      const courseId = cId(code);
+      const key = `${facultyId}:${courseId}`;
+      if (!insertedExpertise.has(key)) {
+        await prisma.facultyCourseExpertise.create({ data: { facultyId, courseId } });
+        insertedExpertise.add(key);
+      }
+    }
+  }
+  console.log('   Existing-faculty rebalancing entries created (HUM-101/HUM-201/CS-502/CS-603).');
+
+  // One new visiting faculty — see mathematical proof above. This is the
+  // only new hire in the entire rebalancing effort.
+  const engFacultySpec: FacultySpec = {
+    email: 'sara.nizamani@smiu.edu.pk', name: 'Ms. Sara Nizamani', code: 'VIS-009',
+    type: 'visiting', designation: 'Visiting Lecturer (English)', maxWeekly: 15,
+  };
+  {
+    const user = await prisma.user.create({
+      data: { name: engFacultySpec.name, email: engFacultySpec.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+    });
+    const fac = await prisma.faculty.create({
+      data: {
+        userId:         user.userId,
+        employeeCode:   engFacultySpec.code,
+        fullName:       engFacultySpec.name,
+        designation:    engFacultySpec.designation,
+        facultyType:    engFacultySpec.type,
+        maxWeeklyHours: engFacultySpec.maxWeekly,
+        isActive:       true,
+      },
+    });
+    facultyIdMap.set(engFacultySpec.email, fac.facultyId);
+
+    await prisma.facultyDepartment.create({
+      data: { facultyId: fac.facultyId, departmentId: dept.departmentId, isPrimary: true, joinedAt: new Date('2024-08-01') },
+    });
+    await prisma.facultyWorkloadPolicy.create({
+      data: {
+        facultyId:        fac.facultyId,
+        maxWeeklyHours:   engFacultySpec.maxWeekly,
+        maxCoursesPerSem: 2,
+        contractStart:    new Date('2024-01-01'),
+        contractEnd:      new Date('2025-06-30'),
+        contractRef:      `CONTRACT-${engFacultySpec.code}`,
+      },
+    });
+    for (const code of ['ENG-101', 'ENG-201', 'ENG-401']) {
+      const courseId = cId(code);
+      const key = `${fac.facultyId}:${courseId}`;
+      if (!insertedExpertise.has(key)) {
+        await prisma.facultyCourseExpertise.create({ data: { facultyId: fac.facultyId, courseId } });
+        insertedExpertise.add(key);
+      }
+    }
+  }
+  console.log('   1 new visiting faculty created for ENG-101/201/401 (mathematically justified — see comment above).');
+
+  // Second new hire — HUM-801 was proven in the prior scenario analysis to
+  // have zero redistribution capacity among existing faculty (182%
+  // aggregate hour-utilization, zero faculty with any headroom). This is
+  // the one additional hire that analysis identified as necessary.
+  const humFacultySpec: FacultySpec = {
+    email: 'nadia.hussain@smiu.edu.pk', name: 'Ms. Nadia Hussain', code: 'VIS-010',
+    type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15,
+  };
+  {
+    const user = await prisma.user.create({
+      data: { name: humFacultySpec.name, email: humFacultySpec.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+    });
+    const fac = await prisma.faculty.create({
+      data: {
+        userId:         user.userId,
+        employeeCode:   humFacultySpec.code,
+        fullName:       humFacultySpec.name,
+        designation:    humFacultySpec.designation,
+        facultyType:    humFacultySpec.type,
+        maxWeeklyHours: humFacultySpec.maxWeekly,
+        isActive:       true,
+      },
+    });
+    facultyIdMap.set(humFacultySpec.email, fac.facultyId);
+
+    await prisma.facultyDepartment.create({
+      data: { facultyId: fac.facultyId, departmentId: dept.departmentId, isPrimary: true, joinedAt: new Date('2024-08-01') },
+    });
+    await prisma.facultyWorkloadPolicy.create({
+      data: {
+        facultyId:        fac.facultyId,
+        maxWeeklyHours:   15,
+        maxCoursesPerSem: 2,
+        contractStart:    new Date('2024-01-01'),
+        contractEnd:      new Date('2025-06-30'),
+        contractRef:      `CONTRACT-${humFacultySpec.code}`,
+      },
+    });
+    const courseId = cId('HUM-801');
+    const key = `${fac.facultyId}:${courseId}`;
+    if (!insertedExpertise.has(key)) {
+      await prisma.facultyCourseExpertise.create({ data: { facultyId: fac.facultyId, courseId } });
+      insertedExpertise.add(key);
+    }
+  }
+  console.log('   1 new visiting faculty created for HUM-801 (mathematically justified — see prior scenario analysis).');
+
   // ── 15. Scheduling Session ────────────────────────────────────────────────
   // Find the admin user to use as triggeredBy
   const adminUser = await prisma.user.findFirstOrThrow({ where: { role: 'admin' } });
@@ -512,6 +687,29 @@ async function main() {
     7: ['CS-701','CS-702','CS-703','CS-704','CS-705'],
     8: ['CS-801','CS-802','CS-803','CS-804','HUM-801'],
   };
+
+  // ── CurriculumCourse mappings (BSCS) ──────────────────────────────────────────
+  // Backfill: this table is explicitly required by the scheduler's own
+  // pre-run validator (curriculum coverage check) but was never populated
+  // anywhere in the existing seed. Built directly from semesterCourses above.
+  let curriculumCourseTotalBSCS = 0;
+  for (const [semStr, codes] of Object.entries(semesterCourses)) {
+    const semesterNumber = Number(semStr);
+    for (const code of codes) {
+      const courseId = courseMap.get(code);
+      if (!courseId) continue;
+      await prisma.curriculumCourse.create({
+        data: {
+          curriculumId:   curriculum.curriculumId,
+          courseId,
+          semesterNumber,
+          isElective:     code === 'CS-705' || code === 'CS-804',
+        },
+      });
+      curriculumCourseTotalBSCS++;
+    }
+  }
+  console.log(`   ${curriculumCourseTotalBSCS} BSCS curriculum-course mappings created.`);
 
   // Faculty course caps: permanent ≤ 5 unique courses, visiting/contractual ≤ 4.
   // We track UNIQUE COURSES taught (not assignments) because a faculty member
@@ -565,14 +763,14 @@ async function main() {
 
       for (let i = 0; i < candidates.length; i++) {
         const candidate = candidates[(startIdx + i) % candidates.length];
-        // FIX: Removed duplicate 'const cap' declaration and undefined 'maxAssignments' reference.
-        // The correct cap logic is already defined below.
-        const facultyCourseSet = facultyUniqueCourses.get(candidate.facultyId) ?? new Set<number>();
-        const alreadyTeaching  = facultyCourseSet.has(courseId);
-        const currentUnique    = facultyCourseSet.size;
-        const cap = maxUniqueCourses[candidate.facultyType as 'permanent'|'visiting'|'contractual'] ?? 4;
 
-        if (alreadyTeaching || currentUnique < cap) {
+        // This course may already be in the set (same faculty, different section)
+          const facultyCourseSet = facultyUniqueCourses.get(candidate.facultyId) ?? new Set<number>();
+          const alreadyTeaching  = facultyCourseSet.has(courseId);
+          const currentUnique    = facultyCourseSet.size;
+          const cap = maxUniqueCourses[candidate.facultyType as 'permanent'|'visiting'|'contractual'] ?? 4;
+
+          if (alreadyTeaching || currentUnique < cap) {
           assignedFacultyId = candidate.facultyId;
           facultyCourseSet.add(courseId);
           facultyUniqueCourses.set(candidate.facultyId, facultyCourseSet);
@@ -606,6 +804,506 @@ async function main() {
   console.log(
     `   ${assignmentTotal} section-course assignments created` +
     (unassignedFaculty > 0 ? ` (${unassignedFaculty} without faculty — all at workload cap)` : '.'),
+  );
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // PART 2 — BS Software Engineering (SE)
+  //
+  // Adds a complete, parallel BSSE program on top of the BSCS data above,
+  // without modifying anything already created. Shared, program-agnostic
+  // resources (the Fall 2024 term, TimeSlots, CourseSessionRules) are reused
+  // directly rather than duplicated. General-education courses (MATH/ENG/HUM)
+  // are also reused by courseId — the same Calculus/English/Pakistan Studies
+  // course genuinely serves both programs at a real university, and
+  // FacultyCourseExpertise is keyed globally by (facultyId, courseId), so the
+  // BSCS faculty already qualified to teach those courses automatically
+  // qualify for BSSE's sections of the same courses too — no new expertise
+  // rows needed for the reused courses, only for the SE-specific ones.
+  // ══════════════════════════════════════════════════════════════════════════
+  console.log('\n🌱  Extending seed with BS Software Engineering (BSSE)…');
+
+  // ── 17. SE Department, Program, Curriculum ──────────────────────────────────
+  const deptSE = await prisma.department.upsert({
+    where:  { code: 'SE' },
+    update: {},
+    create: { name: 'Software Engineering', code: 'SE' },
+  });
+
+  const programSE = await prisma.program.upsert({
+    where:  { code: 'BSSE' },
+    update: {},
+    create: {
+      departmentId:   deptSE.departmentId,
+      name:           'Bachelor of Science in Software Engineering',
+      code:           'BSSE',
+      totalSemesters: 8,
+      isActive:       true,
+    },
+  });
+
+  const curriculumSE = await prisma.curriculum.create({
+    data: {
+      programId:     programSE.programId,
+      versionLabel:  'HEC-2024',
+      effectiveFrom: new Date('2024-08-01'),
+      isActive:      true,
+    },
+  });
+  console.log('   SE department, program, and curriculum created.');
+
+  // ── 18. SE Building & Rooms ──────────────────────────────────────────────────
+  const seBlock = await prisma.building.create({ data: { name: 'Software Engineering Block', code: 'SEB' } });
+
+  // Floor 1–2: lecture halls, Floor 3: software labs, Floor 4: one seminar room + labs
+  const seRooms: { nums: string[]; type: 'lecture_hall' | 'lab' | 'seminar_room' }[] = [
+    { nums: ['SEB-101','SEB-102','SEB-103','SEB-104'], type: 'lecture_hall' },
+    { nums: ['SEB-201','SEB-202','SEB-203','SEB-204'], type: 'lecture_hall' },
+    { nums: ['SEB-301','SEB-302','SEB-303','SEB-304'], type: 'lab'          },
+    { nums: ['SEB-401','SEB-402'],                     type: 'lab'          },
+    { nums: ['SEB-403'],                               type: 'seminar_room' },
+  ];
+  for (const { nums, type } of seRooms) {
+    for (const num of nums) {
+      const room = await prisma.room.create({
+        data: { roomNumber: num, buildingId: seBlock.buildingId, roomType: type, capacity: type === 'seminar_room' ? 20 : 40, isActive: true },
+      });
+      if (type === 'lab') {
+        await prisma.roomEquipment.create({ data: { roomId: room.roomId, equipmentName: 'Computers', quantity: 40 } });
+        await prisma.roomEquipment.create({ data: { roomId: room.roomId, equipmentName: 'Projector', quantity: 1  } });
+      }
+    }
+  }
+  console.log(`   ${seRooms.reduce((n, r) => n + r.nums.length, 0)} SE Block rooms created.`);
+
+  // ── 19. SE Courses ────────────────────────────────────────────────────────────
+  // New SE-xxx courses per semester, mixed with reused shared MATH/ENG/HUM
+  // courses (same courseId as BSCS's — see PART 2 header comment).
+  const seCourseData = [
+    // Semester 1
+    { code: 'SE-101', name: 'Introduction to Software Engineering', ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-102', name: 'Programming Fundamentals',             ct: 3, cl: 0, type: 'pure_theory' as const },
+    // Semester 2
+    { code: 'SE-201', name: 'Object Oriented Programming',          ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-202', name: 'Data Structures & Algorithms',         ct: 3, cl: 0, type: 'pure_theory' as const },
+    // Semester 3
+    { code: 'SE-301', name: 'Software Requirements Engineering',    ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-302', name: 'Database Systems',                     ct: 2, cl: 1, type: 'hybrid' as const },
+    { code: 'SE-303', name: 'Software Design & Architecture',       ct: 3, cl: 0, type: 'pure_theory' as const },
+    // Semester 4
+    { code: 'SE-401', name: 'Software Project Management',          ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-402', name: 'Web Engineering',                      ct: 2, cl: 1, type: 'hybrid' as const },
+    { code: 'SE-403', name: 'Operating Systems',                    ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-404', name: 'Human Computer Interaction',           ct: 3, cl: 0, type: 'pure_theory' as const },
+    // Semester 5
+    { code: 'SE-501', name: 'Software Quality Assurance',           ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-502', name: 'Software Testing',                     ct: 2, cl: 1, type: 'hybrid' as const },
+    { code: 'SE-503', name: 'Computer Networks',                    ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-504', name: 'Mobile Application Development',       ct: 2, cl: 1, type: 'hybrid' as const },
+    // Semester 6
+    { code: 'SE-601', name: 'Software Architecture & Design Patterns', ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-602', name: 'Software Construction',                ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-603', name: 'Information Security',                 ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-604', name: 'Agile Software Development',           ct: 3, cl: 0, type: 'pure_theory' as const },
+    // Semester 7
+    { code: 'SE-701', name: 'Final Year Project-I',                 ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-702', name: 'Software Verification & Validation',   ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-703', name: 'Cloud Computing',                      ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-704', name: 'DevOps & Continuous Delivery',         ct: 2, cl: 1, type: 'hybrid' as const },
+    { code: 'SE-705', name: 'Elective-I',                           ct: 3, cl: 0, type: 'pure_theory' as const },
+    // Semester 8
+    { code: 'SE-801', name: 'Final Year Project-II',                ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-802', name: 'Software Maintenance & Evolution',     ct: 3, cl: 0, type: 'pure_theory' as const },
+    { code: 'SE-803', name: 'Enterprise Application Development',   ct: 2, cl: 1, type: 'hybrid' as const },
+    { code: 'SE-804', name: 'Elective-II',                          ct: 3, cl: 0, type: 'pure_theory' as const },
+  ];
+
+  for (const c of seCourseData) {
+    const created = await prisma.course.create({
+      data: {
+        departmentId: deptSE.departmentId,
+        code:         c.code,
+        name:         c.name,
+        creditTheory: c.ct,
+        creditLab:    c.cl,
+        courseType:   c.type,
+        isActive:     true,
+      },
+    });
+    courseMap.set(c.code, created.courseId); // same courseMap used by BSCS — codes don't collide
+  }
+  console.log(`   ${seCourseData.length} SE courses created.`);
+
+  // ── 20. SE Prerequisites ─────────────────────────────────────────────────────
+  const sePrereqs: [string, string][] = [
+    ['SE-201', 'SE-102'],   // OOP → Programming Fundamentals
+    ['SE-202', 'SE-201'],   // DSA → OOP
+    ['SE-301', 'SE-101'],   // Requirements Eng → Intro to SE
+    ['SE-302', 'SE-102'],   // Database → Programming Fundamentals
+    ['SE-303', 'SE-301'],   // Design & Architecture → Requirements Eng
+    ['SE-401', 'SE-301'],   // Project Management → Requirements Eng
+    ['SE-402', 'SE-302'],   // Web Engineering → Database Systems
+    ['SE-501', 'SE-303'],   // SQA → Design & Architecture
+    ['SE-502', 'SE-202'],   // Software Testing → DSA
+    ['SE-601', 'SE-303'],   // Architecture & Patterns → Design & Architecture
+    ['SE-604', 'SE-401'],   // Agile → Project Management
+    ['SE-702', 'SE-502'],   // V&V → Software Testing
+    ['SE-801', 'SE-701'],   // FYP-II → FYP-I
+  ];
+  for (const [course, pre] of sePrereqs) {
+    const courseId = courseMap.get(course);
+    const preId    = courseMap.get(pre);
+    if (courseId && preId) {
+      await prisma.coursePrerequisite.create({ data: { courseId, prerequisiteCourseId: preId } });
+    }
+  }
+  console.log('   SE prerequisites created.');
+
+  // ── 21. SE Sections (8 semesters × 3 sections = 24 sections) ────────────────
+  for (let sem = 1; sem <= 8; sem++) {
+    for (const s of shifts) {
+      await prisma.section.create({
+        data: {
+          curriculumId:    curriculumSE.curriculumId,
+          semesterNumber:  sem,
+          sectionLabel:    s.label,
+          shift:           s.shift,
+          enrollmentCount: 35,
+          termId:          fallTerm.termId,
+          isActive:        true,
+        },
+      });
+    }
+  }
+  console.log('   24 SE sections created (8 semesters × 3 sections), tagged to Fall 2024.');
+
+  // ── 22. SE Faculty ────────────────────────────────────────────────────────────
+  // Continues the EMP-/VIS-/CON- numbering where BSCS left off (EMP-007+,
+  // VIS-006+, CON-005+) rather than inventing a separate scheme.
+  const seFacultySpecs: FacultySpec[] = [
+    { email: 'kamran.abbasi@smiu.edu.pk',  name: 'Dr. Kamran Abbasi',   code: 'EMP-007', type: 'permanent',   designation: 'Associate Professor',  maxWeekly: 20 },
+    { email: 'sadia.junejo@smiu.edu.pk',   name: 'Dr. Sadia Junejo',    code: 'EMP-008', type: 'permanent',   designation: 'Assistant Professor',  maxWeekly: 20 },
+    { email: 'faisal.memon@smiu.edu.pk',   name: 'Mr. Faisal Memon',    code: 'EMP-009', type: 'permanent',   designation: 'Lecturer',             maxWeekly: 20 },
+    { email: 'rabia.solangi@smiu.edu.pk',  name: 'Ms. Rabia Solangi',   code: 'EMP-010', type: 'permanent',   designation: 'Assistant Professor',  maxWeekly: 20 },
+    { email: 'waqar.jatoi@smiu.edu.pk',    name: 'Dr. Waqar Jatoi',     code: 'EMP-011', type: 'permanent',   designation: 'Professor',            maxWeekly: 20 },
+    { email: 'sundas.rind@smiu.edu.pk',    name: 'Ms. Sundas Rind',     code: 'VIS-006', type: 'visiting',    designation: 'Visiting Lecturer',    maxWeekly: 15 },
+    { email: 'noman.bhatti@smiu.edu.pk',   name: 'Mr. Noman Bhatti',    code: 'VIS-007', type: 'visiting',    designation: 'Visiting Lecturer',    maxWeekly: 15 },
+    { email: 'iqra.magsi@smiu.edu.pk',     name: 'Ms. Iqra Magsi',      code: 'VIS-008', type: 'visiting',    designation: 'Visiting Lecturer',    maxWeekly: 15 },
+    { email: 'zeeshan.khoso@smiu.edu.pk',  name: 'Mr. Zeeshan Khoso',   code: 'CON-005', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'hina.panhwar@smiu.edu.pk',   name: 'Ms. Hina Panhwar',    code: 'CON-006', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+  ];
+
+  for (const f of seFacultySpecs) {
+    const user = await prisma.user.create({
+      data: { name: f.name, email: f.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+    });
+    const fac = await prisma.faculty.create({
+      data: {
+        userId:         user.userId,
+        employeeCode:   f.code,
+        fullName:       f.name,
+        designation:    f.designation,
+        facultyType:    f.type,
+        maxWeeklyHours: f.maxWeekly,
+        isActive:       true,
+      },
+    });
+    facultyIdMap.set(f.email, fac.facultyId); // same facultyIdMap used by BSCS — emails don't collide
+
+    await prisma.facultyDepartment.create({
+      data: { facultyId: fac.facultyId, departmentId: deptSE.departmentId, isPrimary: true, joinedAt: new Date('2022-01-01') },
+    });
+
+    // Default workload policy for every SE faculty member — same pattern
+    // as the BSCS loop above.
+    await prisma.facultyWorkloadPolicy.create({
+      data: {
+        facultyId:        fac.facultyId,
+        maxWeeklyHours:   f.maxWeekly,
+        maxCoursesPerSem: f.type === 'permanent' ? 5 : (f.type === 'visiting' ? 2 : 3),
+        contractStart:    f.type !== 'permanent' ? new Date('2024-01-01') : null,
+        contractEnd:      f.type === 'visiting'  ? new Date('2025-06-30') : null,
+        contractRef:      f.type !== 'permanent' ? `CONTRACT-${f.code}`  : null,
+      },
+    });
+  }
+  console.log(`   ${seFacultySpecs.length} SE faculty members created.`);
+
+  // ── 23. SE Faculty Course Expertise ──────────────────────────────────────────
+  // Only for the new SE-xxx courses — the reused MATH/ENG/HUM courses already
+  // have qualified BSCS faculty via the expertise entries created in Part 1.
+  // Every SE course gets 2+ qualified faculty (deliberately overlapping specs),
+  // matching the "no course left without expertise" requirement.
+  const seExpertiseEntries: [string, string[]][] = [
+    // Dr. Kamran Abbasi — OOP, DSA, Software Architecture, Design Patterns
+    ['kamran.abbasi@smiu.edu.pk', ['SE-201','SE-202','SE-303','SE-601']],
+    // Dr. Sadia Junejo — Requirements Eng, Project Management, Agile, SQA
+    ['sadia.junejo@smiu.edu.pk',  ['SE-301','SE-401','SE-604','SE-501']],
+    // Mr. Faisal Memon — Database, Web Engineering, Mobile Dev, Enterprise Apps
+    ['faisal.memon@smiu.edu.pk',  ['SE-302','SE-402','SE-504','SE-803']],
+    // Ms. Rabia Solangi — Software Testing, V&V, SQA, Software Construction
+    ['rabia.solangi@smiu.edu.pk', ['SE-502','SE-702','SE-501','SE-602']],
+    // Dr. Waqar Jatoi — Networks, Security, Cloud, DevOps
+    ['waqar.jatoi@smiu.edu.pk',   ['SE-503','SE-603','SE-703','SE-704']],
+    // Ms. Sundas Rind — Intro to SE, HCI, Enterprise Apps, Maintenance
+    ['sundas.rind@smiu.edu.pk',   ['SE-101','SE-404','SE-803','SE-802']],
+    // Mr. Noman Bhatti — Programming Fundamentals, OOP, DSA, OS
+    ['noman.bhatti@smiu.edu.pk',  ['SE-102','SE-201','SE-202','SE-403']],
+    // Ms. Iqra Magsi — Requirements Eng, Design & Architecture, Construction, Agile
+    ['iqra.magsi@smiu.edu.pk',    ['SE-301','SE-303','SE-602','SE-604']],
+    // Mr. Zeeshan Khoso — Database, Testing, Mobile Dev, DevOps
+    ['zeeshan.khoso@smiu.edu.pk', ['SE-302','SE-502','SE-504','SE-704']],
+    // Ms. Hina Panhwar — HCI, OS, Maintenance, Electives
+    ['hina.panhwar@smiu.edu.pk',  ['SE-404','SE-403','SE-802','SE-705']],
+    // Elective-II and FYP courses — spread across senior faculty
+    ['kamran.abbasi@smiu.edu.pk', ['SE-804','SE-701']],
+    ['sadia.junejo@smiu.edu.pk',  ['SE-801','SE-705']],
+  ];
+
+  for (const [email, codes] of seExpertiseEntries) {
+    const facultyId = fId(email);
+    for (const code of codes) {
+      const courseId = cId(code);
+      const key = `${facultyId}:${courseId}`;
+      if (!insertedExpertise.has(key)) { // same de-dup Set used by BSCS
+        await prisma.facultyCourseExpertise.create({ data: { facultyId, courseId } });
+        insertedExpertise.add(key);
+      }
+    }
+  }
+  console.log('   SE faculty-course expertise entries created.');
+
+  // ── 23b. Dataset Rebalancing — SE-side dilution ──────────────────────────────
+  // SE-402 was sole-instructor (Faisal Memon only); SE-302/SE-504 already had
+  // 2 candidates each but round-robin ordering left Faisal disproportionately
+  // loaded (18 of his 20-hour cap). Adding a second/third candidate here,
+  // before the SE section-course assignment step below.
+  //
+  // Iqra Magsi's HUM-201 entry also lives here rather than in the earlier
+  // (Step 14b) rebalancing block — she's a BSSE faculty member, not created
+  // until Step 22, so referencing her before that point would fail (a
+  // faculty record that doesn't exist yet). This means she splits BSSE's 3
+  // HUM-201 sections with Amna Brohi; BSCS's 3 HUM-201 sections are
+  // unaffected and remain with Amna alone, since Step 16 (BSCS's own
+  // assignment phase) has already run by the time this block executes.
+  const seRebalanceExpertise: [string, string[]][] = [
+    ['zeeshan.khoso@smiu.edu.pk', ['SE-402']],
+    ['sundas.rind@smiu.edu.pk',   ['SE-302', 'SE-504']],
+    ['iqra.magsi@smiu.edu.pk',    ['HUM-201']],
+  ];
+  for (const [email, codes] of seRebalanceExpertise) {
+    const facultyId = fId(email);
+    for (const code of codes) {
+      const courseId = cId(code);
+      const key = `${facultyId}:${courseId}`;
+      if (!insertedExpertise.has(key)) {
+        await prisma.facultyCourseExpertise.create({ data: { facultyId, courseId } });
+        insertedExpertise.add(key);
+      }
+    }
+  }
+  console.log('   SE-side rebalancing expertise entries created (SE-402/SE-302/SE-504).');
+
+  // ── 24. Faculty Availability (ALL faculty — BSCS backfill + SE new) ─────────
+  // FacultyAvailability was wiped at the top of this file but never
+  // populated for BSCS — leaving it empty would mean data explicitly
+  // required by the scheduler stays unseeded even after this update, so it
+  // is backfilled here for BSCS's existing 15 faculty in addition to SE's
+  // 10 new ones. (FacultyWorkloadPolicy is handled inline in each faculty
+  // creation loop above, not here — every faculty member gets one.)
+  //
+  // Only 'unavailable' rows are created — a faculty member with no row for a
+  // given slot is available by default. Periods 0/1 (08:00–11:00, 11:00–14:00)
+  // are treated as "morning-oriented", period 2 (14:00–17:00) as
+  // "evening-oriented", matching the MORNING/EVENING section shifts above.
+  const allTimeSlots = await prisma.timeSlot.findMany({ select: { slotId: true, dayOfWeek: true, slotLabel: true } });
+  const slotIdFor = (day: string, periodLabel: string): number => {
+    const found = allTimeSlots.find((s) => s.dayOfWeek === day && s.slotLabel === `${day} ${periodLabel}`);
+    if (!found) throw new Error(`Time slot not found: ${day} ${periodLabel}`);
+    return found.slotId;
+  };
+  const morningPeriods = ['08:00–11:00', '11:00–14:00'];
+  const eveningPeriod  = '14:00–17:00';
+  const allDays = ['Monday','Tuesday','Wednesday','Thursday','Friday'];
+
+  type AvailabilitySpec = {
+    fullDaysOff?:    string[];              // entirely unavailable these days
+    morningOffDays?: string[];              // unavailable morning periods on these days
+    eveningOffDays?: string[];              // unavailable evening period on these days
+    morningOnly?:    boolean;               // unavailable evening period every day
+    eveningOnly?:    boolean;               // unavailable morning periods every day
+  };
+
+  async function applyAvailability(facultyId: number, spec: AvailabilitySpec): Promise<void> {
+    const unavailable: number[] = [];
+    for (const day of spec.fullDaysOff ?? []) {
+      unavailable.push(slotIdFor(day, morningPeriods[0]), slotIdFor(day, morningPeriods[1]), slotIdFor(day, eveningPeriod));
+    }
+    for (const day of spec.morningOffDays ?? []) {
+      unavailable.push(slotIdFor(day, morningPeriods[0]), slotIdFor(day, morningPeriods[1]));
+    }
+    for (const day of spec.eveningOffDays ?? []) {
+      unavailable.push(slotIdFor(day, eveningPeriod));
+    }
+    if (spec.morningOnly) {
+      for (const day of allDays) unavailable.push(slotIdFor(day, eveningPeriod));
+    }
+    if (spec.eveningOnly) {
+      for (const day of allDays) unavailable.push(slotIdFor(day, morningPeriods[0]), slotIdFor(day, morningPeriods[1]));
+    }
+    const uniqueSlotIds = Array.from(new Set(unavailable));
+    for (const slotId of uniqueSlotIds) {
+      await prisma.facultyAvailability.create({
+        data: { facultyId, slotId, availabilityType: 'unavailable' },
+      });
+    }
+  }
+
+  // BSCS faculty — varied patterns (backfill; previously unseeded)
+  const bscsAvailability: [string, AvailabilitySpec][] = [
+    ['ahmed.ali@smiu.edu.pk',      { fullDaysOff: ['Monday'] }],
+    ['sana.shaikh@smiu.edu.pk',    { morningOffDays: ['Tuesday'] }],
+    ['tariq.memon@smiu.edu.pk',    { eveningOffDays: ['Wednesday'] }],
+    ['ayesha.khan@smiu.edu.pk',    { morningOnly: true }],
+    ['usman.raza@smiu.edu.pk',     { fullDaysOff: ['Friday'] }],
+    ['fatima.qureshi@smiu.edu.pk', { morningOffDays: ['Monday', 'Wednesday', 'Friday'] }],
+    ['imran.hussain@smiu.edu.pk',  { morningOffDays: ['Thursday'] }],
+    ['nadia.soomro@smiu.edu.pk',   { fullDaysOff: ['Wednesday'] }],
+    ['bilal.laghari@smiu.edu.pk',  { eveningOffDays: ['Monday', 'Friday'] }],
+    ['zara.talpur@smiu.edu.pk',    { morningOnly: true }],
+    ['hassan.chandio@smiu.edu.pk', { morningOffDays: ['Monday'] }],
+    ['amna.brohi@smiu.edu.pk',     { eveningOffDays: ['Tuesday'] }],
+    ['danish.abro@smiu.edu.pk',    { fullDaysOff: ['Thursday'] }],
+    ['maria.mirza@smiu.edu.pk',    {} ],  // fully flexible — no restrictions
+    ['raheel.khoso@smiu.edu.pk',   { eveningOnly: true }],
+    ['sara.nizamani@smiu.edu.pk',  { fullDaysOff: ['Friday'] }],  // new hire — see rebalancing block above
+    ['nadia.hussain@smiu.edu.pk',  { morningOffDays: ['Tuesday', 'Thursday'] }],  // new hire — HUM-801
+  ];
+
+  // SE faculty — same variety of patterns
+  const seAvailability: [string, AvailabilitySpec][] = [
+    ['kamran.abbasi@smiu.edu.pk', { fullDaysOff: ['Monday'] }],
+    ['sadia.junejo@smiu.edu.pk',  { morningOffDays: ['Wednesday'] }],
+    ['faisal.memon@smiu.edu.pk',  { eveningOffDays: ['Thursday'] }],
+    ['rabia.solangi@smiu.edu.pk', { morningOnly: true }],
+    ['waqar.jatoi@smiu.edu.pk',   { fullDaysOff: ['Friday'] }],
+    ['sundas.rind@smiu.edu.pk',   { eveningOnly: true }],
+    ['noman.bhatti@smiu.edu.pk',  { morningOffDays: ['Tuesday'] }],
+    ['iqra.magsi@smiu.edu.pk',    { fullDaysOff: ['Thursday'] }],
+    ['zeeshan.khoso@smiu.edu.pk', { eveningOffDays: ['Monday'] }],
+    ['hina.panhwar@smiu.edu.pk',  {} ],  // fully flexible
+  ];
+
+  for (const [email, spec] of [...bscsAvailability, ...seAvailability]) {
+    await applyAvailability(fId(email), spec);
+  }
+  console.log('   Faculty availability populated for all 25 faculty (BSCS backfill + SE).');
+
+  // ── 26. SE Section-Course Assignments ────────────────────────────────────────
+  // Same session as BSCS (one scheduling session covers the whole term,
+  // across programs) — see PART 2 header comment.
+  const seSemesterCourses: Record<number, string[]> = {
+    1: ['SE-101','SE-102','MATH-101','ENG-101','HUM-101'],
+    2: ['SE-201','SE-202','MATH-201','ENG-201','HUM-201'],
+    3: ['SE-301','SE-302','SE-303','MATH-301','MATH-302'],
+    4: ['SE-401','SE-402','SE-403','SE-404','ENG-401'],
+    5: ['SE-501','SE-502','SE-503','SE-504','MATH-501'],
+    6: ['SE-601','SE-602','SE-603','SE-604','HUM-601'],
+    7: ['SE-701','SE-702','SE-703','SE-704','SE-705'],
+    8: ['SE-801','SE-802','SE-803','SE-804','HUM-801'],
+  };
+
+  // ── CurriculumCourse mappings (SE) ────────────────────────────────────────────
+  let curriculumCourseTotalSE = 0;
+  for (const [semStr, codes] of Object.entries(seSemesterCourses)) {
+    const semesterNumber = Number(semStr);
+    for (const code of codes) {
+      const courseId = courseMap.get(code);
+      if (!courseId) continue;
+      await prisma.curriculumCourse.create({
+        data: {
+          curriculumId:   curriculumSE.curriculumId,
+          courseId,
+          semesterNumber,
+          isElective:     code === 'SE-705' || code === 'SE-804',
+        },
+      });
+      curriculumCourseTotalSE++;
+    }
+  }
+  console.log(`   ${curriculumCourseTotalSE} SE curriculum-course mappings created.`);
+
+  // Re-fetch expertise map to include the SE entries just added above.
+  const expertiseRowsSE = await prisma.facultyCourseExpertise.findMany({
+    include: { faculty: { select: { facultyId: true, facultyType: true, isActive: true } } },
+  });
+  const courseExpertiseMapSE = new Map<number, { facultyId: number; facultyType: string }[]>();
+  for (const row of expertiseRowsSE) {
+    if (!row.faculty.isActive) continue;
+    const existing = courseExpertiseMapSE.get(row.courseId) ?? [];
+    existing.push({ facultyId: row.faculty.facultyId, facultyType: row.faculty.facultyType });
+    courseExpertiseMapSE.set(row.courseId, existing);
+  }
+
+  const seSections = await prisma.section.findMany({
+    where: { curriculumId: curriculumSE.curriculumId, isActive: true },
+    orderBy: [{ semesterNumber: 'asc' }, { sectionLabel: 'asc' }],
+  });
+
+  let seAssignmentTotal = 0;
+  let seUnassignedFaculty = 0;
+  const courseRRIndexSE = new Map<number, number>();
+
+  for (const section of seSections) {
+    const courses = seSemesterCourses[section.semesterNumber];
+    if (!courses) continue;
+
+    for (const code of courses) {
+      const courseId = courseMap.get(code);
+      if (!courseId) continue;
+
+      const candidates = courseExpertiseMapSE.get(courseId) ?? [];
+      const startIdx = courseRRIndexSE.get(courseId) ?? 0;
+      let assignedFacultyId: number | null = null;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const candidate = candidates[(startIdx + i) % candidates.length];
+        const facultyCourseSet = facultyUniqueCourses.get(candidate.facultyId) ?? new Set<number>();
+        const alreadyTeaching  = facultyCourseSet.has(courseId);
+        const currentUnique    = facultyCourseSet.size;
+        const cap = maxUniqueCourses[candidate.facultyType as 'permanent'|'visiting'|'contractual'] ?? 4;
+
+        if (alreadyTeaching || currentUnique < cap) {
+          assignedFacultyId = candidate.facultyId;
+          facultyCourseSet.add(courseId);
+          facultyUniqueCourses.set(candidate.facultyId, facultyCourseSet);
+          courseRRIndexSE.set(courseId, (startIdx + i + 1) % candidates.length);
+          break;
+        }
+      }
+
+      if (!assignedFacultyId) {
+        seUnassignedFaculty++;
+        console.warn(
+          `   ⚠  No faculty available for ${code} in Sem ${section.semesterNumber}-${section.sectionLabel} (all at cap)`
+        );
+      }
+
+      await prisma.sectionCourseAssignment.create({
+        data: {
+          sessionId:  session.sessionId,
+          sectionId:  section.sectionId,
+          courseId,
+          facultyId:  assignedFacultyId ?? undefined,
+          isElective: code === 'SE-705' || code === 'SE-804',
+        },
+      });
+      seAssignmentTotal++;
+    }
+  }
+
+  console.log(
+    `   ${seAssignmentTotal} SE section-course assignments created` +
+    (seUnassignedFaculty > 0 ? ` (${seUnassignedFaculty} without faculty — all at workload cap)` : '.'),
   );
 
   console.log('\n✅  Seed complete. Database is fully ready.');

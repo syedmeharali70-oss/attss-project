@@ -158,14 +158,37 @@ export function checkDoubleBookings(
   const roomSlotGenes    = new Map<string, string[]>(); // `${roomId}:${slotId}` → unitIds
   const sectionSlotGenes = new Map<string, string[]>(); // `${sectionId}:${slotId}` → unitIds
 
+  // unitId → gene, built once, reused below to attach a geneSnapshot to
+  // every violation this function pushes.
+  const geneByUnitId = new Map<string, Gene>();
+
   for (const gene of chromosome) {
     const unit = units.get(gene.unitId);
     if (!unit) continue;
 
+    geneByUnitId.set(gene.unitId, gene);
     appendToListMap(facultySlotGenes, `${gene.facultyId}:${gene.slotId}`,   gene.unitId);
     appendToListMap(roomSlotGenes,    `${gene.roomId}:${gene.slotId}`,       gene.unitId);
     appendToListMap(sectionSlotGenes, `${unit.sectionId}:${gene.slotId}`,   gene.unitId);
   }
+
+  // Snapshot for a given unitId — IDs only, resolved to human-readable
+  // names later, at read time (see the /api/constraint-violations route).
+  // Returns undefined if the gene or its unit can't be found (defensive —
+  // shouldn't happen given both maps are built from the same chromosome).
+  const snapshotFor = (unitId: string): ViolationDetail['geneSnapshot'] => {
+    const gene = geneByUnitId.get(unitId);
+    const unit = units.get(unitId);
+    if (!gene || !unit) return undefined;
+    return {
+      sectionId: unit.sectionId,
+      courseId:  unit.courseId,
+      facultyId: gene.facultyId,
+      roomId:    gene.roomId,
+      slotId:    gene.slotId,
+      entryType: unit.entryType,
+    };
+  };
 
   // Faculty double-bookings
   for (const [key, unitIds] of facultySlotGenes) {
@@ -179,6 +202,7 @@ export function checkDoubleBookings(
           description:   `Faculty #${rawFacultyId} is double-booked in slot #${rawSlotId}` +
                          (s ? ` (${s.dayOfWeek} ${s.startTime}–${s.endTime})` : ''),
           geneUnitId:    unitId,
+          geneSnapshot:  snapshotFor(unitId),
         });
       }
     }
@@ -196,6 +220,7 @@ export function checkDoubleBookings(
           description:   `Room #${rawRoomId} is double-booked in slot #${rawSlotId}` +
                          (s ? ` (${s.dayOfWeek} ${s.startTime}–${s.endTime})` : ''),
           geneUnitId:    unitId,
+          geneSnapshot:  snapshotFor(unitId),
         });
       }
     }
@@ -213,6 +238,7 @@ export function checkDoubleBookings(
           description:   `Section #${rawSectionId} is double-booked in slot #${rawSlotId}` +
                          (s ? ` (${s.dayOfWeek} ${s.startTime}–${s.endTime})` : ''),
           geneUnitId:    unitId,
+          geneSnapshot:  snapshotFor(unitId),
         });
       }
     }

@@ -31,10 +31,12 @@ export interface SessionOption {
 }
 
 export interface CloneResult {
-  targetSessionId:         number;
-  assignmentsCloned:       number;
-  assignmentsSkipped:      number;
-  constraintConfigsCloned: number;
+  targetSessionId:          number;
+  assignmentsCloned:        number;
+  assignmentsUpdated:       number;
+  assignmentsSkipped:       number;
+  assignmentsSkippedManual: number;
+  constraintConfigsCloned:  number;
 }
 
 interface CloneSessionModalProps {

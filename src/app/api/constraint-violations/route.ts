@@ -17,7 +17,12 @@
  *   Export consumers depend on these field names as column headers.
  * • entryId is nullable (Int?) in the schema. Violations produced for genes that
  *   could not be written due to a DB uniqueness conflict have entryId = null.
- *   All entry-context fields are null in that case.
+ *   Entry-context fields are still populated in that case, resolved from
+ *   ConstraintViolation.geneSnapshot (an ID-only snapshot of the gene's
+ *   intended placement, captured by checkDoubleBookings() at violation-
+ *   detection time — see the "Resolve entry details from geneSnapshot"
+ *   section below). Fields are only left null if geneSnapshot itself is also
+ *   absent, or one of its referenced IDs fails to resolve.
  * • slot.startTime and slot.endTime are @db.Time(0) fields. Prisma returns them
  *   as JavaScript Date objects; fromTimeDate() converts them to "HH:MM" strings.
  *   The conversion is only applied when entry is non-null.
@@ -70,6 +75,18 @@ interface NormalisedViolation {
   violationType: string;
   description:   string | null;
   entryId:       number | null;
+  // ID-only snapshot captured at violation-detection time (see
+  // checkDoubleBookings in constraints.ts). Used below to resolve full
+  // placement details when entry is null — i.e. when the gene's
+  // TimetableEntry write was skipped by a DB unique constraint.
+  geneSnapshot: {
+    sectionId: number;
+    courseId:  number;
+    facultyId: number;
+    roomId:    number;
+    slotId:    number;
+    entryType: string;
+  } | null;
   // Nullable entry context — populated from TimetableEntry for both paths.
   // null when entryId is null (P2002-skipped gene).
   entry: {
@@ -144,6 +161,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           violationType: true,
           description:   true,
           entryId:       true,
+          geneSnapshot:  true,
           entry: {
             select: {
               entryType: true,
@@ -186,6 +204,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         violationType: v.violationType,
         description:   v.description,
         entryId:       v.entryId,
+        geneSnapshot:  v.geneSnapshot as NormalisedViolation['geneSnapshot'],
         entry:         v.entry
           ? {
               entryType:           v.entry.entryType,
@@ -219,6 +238,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           violationType: true,
           description:   true,
           entryId:       true,
+          geneSnapshot:  true,
         },
         orderBy: [
           { severity:      'asc' },
@@ -278,6 +298,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           violationType: v.violationType,
           description:   v.description,
           entryId:       v.entryId,
+          geneSnapshot:  v.geneSnapshot as NormalisedViolation['geneSnapshot'],
           entry:         entry
             ? {
                 entryType:           entry.entryType,
@@ -297,6 +318,86 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
             : null,
         };
       });
+    }
+
+    // ── Resolve entry details from geneSnapshot where entry is null ──────────
+    // Applies identically to both paths above, since both produce the same
+    // NormalisedViolation[] shape by this point. A violation with entry=null
+    // and a geneSnapshot represents a gene whose TimetableEntry write was
+    // skipped by a DB unique constraint (e.g. two genes sharing the same
+    // faculty+slot) — the snapshot still describes what was actually
+    // proposed, so it's resolved here into the exact same entry shape the
+    // real join produces, letting the common flat mapper below treat both
+    // sources identically with no further changes.
+    const needsResolution = normalisedViolations.filter((v) => !v.entry && v.geneSnapshot);
+
+    if (needsResolution.length > 0) {
+      const sectionIds = [...new Set(needsResolution.map((v) => v.geneSnapshot!.sectionId))];
+      const courseIds  = [...new Set(needsResolution.map((v) => v.geneSnapshot!.courseId))];
+      const facultyIds = [...new Set(needsResolution.map((v) => v.geneSnapshot!.facultyId))];
+      const roomIds    = [...new Set(needsResolution.map((v) => v.geneSnapshot!.roomId))];
+      const slotIds    = [...new Set(needsResolution.map((v) => v.geneSnapshot!.slotId))];
+
+      const [sections, courses, facultyRows, rooms, slots] = await Promise.all([
+        prisma.section.findMany({
+          where:  { sectionId: { in: sectionIds } },
+          select: { sectionId: true, sectionLabel: true, semesterNumber: true },
+        }),
+        prisma.course.findMany({
+          where:  { courseId: { in: courseIds } },
+          select: { courseId: true, code: true, name: true },
+        }),
+        prisma.faculty.findMany({
+          where:  { facultyId: { in: facultyIds } },
+          select: { facultyId: true, fullName: true, employeeCode: true },
+        }),
+        prisma.room.findMany({
+          where:  { roomId: { in: roomIds } },
+          select: { roomId: true, roomNumber: true, building: { select: { code: true } } },
+        }),
+        prisma.timeSlot.findMany({
+          where:  { slotId: { in: slotIds } },
+          select: { slotId: true, dayOfWeek: true, startTime: true, endTime: true },
+        }),
+      ]);
+
+      const sectionById = new Map(sections.map((s) => [s.sectionId, s]));
+      const courseById  = new Map(courses.map((c) => [c.courseId, c]));
+      const facultyById = new Map(facultyRows.map((f) => [f.facultyId, f]));
+      const roomById    = new Map(rooms.map((r) => [r.roomId, r]));
+      const slotById    = new Map(slots.map((s) => [s.slotId, s]));
+
+      for (const v of normalisedViolations) {
+        if (v.entry || !v.geneSnapshot) continue;
+
+        const section = sectionById.get(v.geneSnapshot.sectionId);
+        const course  = courseById.get(v.geneSnapshot.courseId);
+        const faculty = facultyById.get(v.geneSnapshot.facultyId);
+        const room    = roomById.get(v.geneSnapshot.roomId);
+        const slot    = slotById.get(v.geneSnapshot.slotId);
+
+        // Only build entry if every referenced ID actually resolved — a
+        // partial/best-effort reconstruction with some fields missing would
+        // be misleading. In the normal case (nothing deleted mid-session)
+        // all five always resolve.
+        if (!section || !course || !faculty || !room || !slot) continue;
+
+        v.entry = {
+          entryType:           v.geneSnapshot.entryType,
+          sectionId:           section.sectionId,
+          sectionLabel:        section.sectionLabel,
+          semesterNumber:      section.semesterNumber,
+          courseCode:          course.code,
+          courseName:          course.name,
+          facultyFullName:     faculty.fullName,
+          facultyEmployeeCode: faculty.employeeCode,
+          roomNumber:          room.roomNumber,
+          buildingCode:        room.building.code,
+          dayOfWeek:           slot.dayOfWeek,
+          startTime:           slot.startTime,
+          endTime:             slot.endTime,
+        };
+      }
     }
 
     // ── Common flat mapper ───────────────────────────────────────────────────

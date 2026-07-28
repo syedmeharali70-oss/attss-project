@@ -370,6 +370,24 @@ export interface ViolationDetail {
   description:   string;
   /** unitId of the gene that caused this violation — links to TimetableEntry via entryId. */
   geneUnitId:    string;
+  /**
+   * Snapshot of the gene's placement (IDs only, not yet resolved to
+   * human-readable names) at the moment this violation was detected.
+   * Populated by checkDoubleBookings() so the UI can show full placement
+   * details even for a gene whose TimetableEntry write was skipped by a
+   * DB unique constraint (e.g. uq_faculty_slot) — in that case entryId is
+   * null and there's nothing to join against, but this snapshot still
+   * describes what was actually proposed. Optional: other violation-
+   * detecting functions don't currently populate it.
+   */
+  geneSnapshot?: {
+    sectionId: number;
+    courseId:  number;
+    facultyId: number;
+    roomId:    number;
+    slotId:    number;
+    entryType: EntryType;
+  };
 }
 
 // ── Engine result ────────────────────────────────────────────────────────────

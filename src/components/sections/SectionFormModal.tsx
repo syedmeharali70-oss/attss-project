@@ -1,7 +1,23 @@
 "use client";
 
+/**
+ * src/components/sections/SectionFormModal.tsx
+ *
+ * Create/Edit modal for Section records.
+ *
+ * Milestone 2 (Planning redesign) changes:
+ *   - Added an optional Term dropdown so a section can be tagged with
+ *     the academic term it belongs to. This is what lets a Scheduling
+ *     Session's planning step know which sections to include, instead
+ *     of falling back to "all active sections."
+ *
+ * Uses apiFetch (HttpOnly cookie auth) — the project's established
+ * standard since the Phase 2 auth migration.
+ */
+
 import React, { useState, useEffect, useRef } from "react";
 import { X, Loader2, Plus, AlertCircle } from "lucide-react";
+import { apiFetch } from "@/lib/apiFetch";
 
 interface CurriculumOption {
   curriculumId:  number;
@@ -14,6 +30,13 @@ interface CurriculumOption {
   };
 }
 
+// NEW (Planning redesign, Milestone 2)
+interface TermOption {
+  termId:    number;
+  label:     string;
+  isCurrent: boolean;
+}
+
 interface Section {
   sectionId:      number;
   curriculumId:   number;
@@ -21,12 +44,14 @@ interface Section {
   sectionLabel:   string;
   enrollmentCount: number;
   shift:          "MORNING" | "EVENING";
+  termId:         number | null;   // NEW (Milestone 2)
   isActive:       boolean;
   curriculum?: {
     curriculumId: number;
     versionLabel: string;
     program?: { name: string; code: string; totalSemesters: number };
   };
+  term?: { termId: number; label: string; isCurrent: boolean } | null;  // NEW (Milestone 2)
 }
 
 interface SectionFormModalProps {
@@ -48,13 +73,20 @@ export default function SectionFormModal({
     sectionLabel:   "",
     enrollmentCount: 30,
     shift:          "MORNING" as "MORNING" | "EVENING",
+    termId:         null as number | null,   // NEW (Milestone 2)
   });
 
   const [curricula,        setCurricula]        = useState<CurriculumOption[]>([]);
   const [curriculaLoading, setCurriculaLoading] = useState(false);
   const [curriculaError,   setCurriculaError]   = useState<string | null>(null);
-  const [submitting,       setSubmitting]       = useState(false);
-  const [error,            setError]            = useState<string | null>(null);
+
+  // NEW (Milestone 2) — term options for the dropdown
+  const [terms,        setTerms]        = useState<TermOption[]>([]);
+  const [termsLoading, setTermsLoading] = useState(false);
+  const [termsError,   setTermsError]   = useState<string | null>(null);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [error,      setError]      = useState<string | null>(null);
 
   const submitLockRef = useRef(false);
 
@@ -70,15 +102,7 @@ export default function SectionFormModal({
     setCurriculaLoading(true);
     setCurriculaError(null);
 
-    const controller = new AbortController();
-    const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-    const token = match ? match[2] : "";
-    const role  = localStorage.getItem("role") || "ADMIN";
-
-    fetch("/api/curricula?isActive=true", {
-      headers: { Authorization: `Bearer ${token}`, "x-user-role": role },
-      signal: controller.signal,
-    })
+    apiFetch("/api/curricula?isActive=true")
       .then((r) => r.json())
       .then((res) => {
         if (res.success && Array.isArray(res.data)) {
@@ -87,13 +111,32 @@ export default function SectionFormModal({
           setCurriculaError(res.message || "Failed to load curricula.");
         }
       })
-      .catch((err) => {
-        if (err.name === "AbortError") return;
+      .catch(() => {
         setCurriculaError("Network error while loading curricula.");
       })
       .finally(() => setCurriculaLoading(false));
+  }, [isOpen]);
 
-    return () => controller.abort();
+  // NEW (Milestone 2) — fetch academic terms for the dropdown
+  useEffect(() => {
+    if (!isOpen) return;
+
+    setTermsLoading(true);
+    setTermsError(null);
+
+    apiFetch("/api/academic-terms")
+      .then((r) => r.json())
+      .then((res) => {
+        if (res.success && Array.isArray(res.data)) {
+          setTerms(res.data);
+        } else {
+          setTermsError(res.message || "Failed to load academic terms.");
+        }
+      })
+      .catch(() => {
+        setTermsError("Network error while loading academic terms.");
+      })
+      .finally(() => setTermsLoading(false));
   }, [isOpen]);
 
   // Sync form on edit/open
@@ -105,11 +148,12 @@ export default function SectionFormModal({
         sectionLabel:    sectionToEdit.sectionLabel,
         enrollmentCount: sectionToEdit.enrollmentCount,
         shift:           sectionToEdit.shift,
+        termId:          sectionToEdit.termId ?? null,   // NEW (Milestone 2)
       });
     } else {
       setFormData({
         curriculumId: 0, semesterNumber: 1, sectionLabel: "",
-        enrollmentCount: 30, shift: "MORNING",
+        enrollmentCount: 30, shift: "MORNING", termId: null,
       });
     }
     setError(null);
@@ -147,25 +191,18 @@ export default function SectionFormModal({
     const method = sectionToEdit ? "PUT" : "POST";
 
     try {
-      const match = document.cookie.match(new RegExp("(^| )token=([^;]+)"));
-      const token = match ? match[2] : "";
-      const role  = localStorage.getItem("role") || "ADMIN";
-
       const payload = {
         curriculumId:    formData.curriculumId,
         semesterNumber:  Number(formData.semesterNumber),
         sectionLabel:    formData.sectionLabel.trim().toUpperCase(),
         enrollmentCount: Number(formData.enrollmentCount),
         shift:           formData.shift,
+        termId:          formData.termId,   // NEW (Milestone 2) — may be null
       };
 
-      const response = await fetch(url, {
+      const response = await apiFetch(url, {
         method,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization:  `Bearer ${token}`,
-          "x-user-role":  role,
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
 
@@ -208,6 +245,14 @@ export default function SectionFormModal({
             <div className="flex items-start gap-2 p-3 bg-amber-50 border border-amber-100 text-amber-700 text-[12px] font-medium rounded-xl">
               <AlertCircle size={15} className="shrink-0 mt-0.5" />
               <span>{curriculaError}</span>
+            </div>
+          )}
+
+          {/* NEW (Milestone 2): term fetch error — non-blocking, since termId is optional */}
+          {termsError && (
+            <div className="flex items-start gap-2 p-3 bg-amber-50 border border-amber-100 text-amber-700 text-[12px] font-medium rounded-xl">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <span>{termsError}</span>
             </div>
           )}
 
@@ -299,6 +344,33 @@ export default function SectionFormModal({
                 <option value="EVENING">Evening</option>
               </select>
             </div>
+          </div>
+
+          {/* NEW (Milestone 2): Term selector — optional, nullable */}
+          <div>
+            <label className="block text-[12px] font-bold text-gray-600 mb-1.5 uppercase tracking-wider">
+              Academic Term
+            </label>
+            <select
+              value={formData.termId ?? ""}
+              disabled={termsLoading}
+              onChange={(e) =>
+                setFormData({
+                  ...formData,
+                  termId: e.target.value === "" ? null : Number(e.target.value),
+                })
+              }
+              className="w-full px-3 py-2.5 rounded-xl border border-gray-200 text-[13px] font-medium bg-white text-gray-700 focus:outline-none focus:border-[#3B96FF] transition-all disabled:bg-gray-50 disabled:text-gray-400"
+            >
+              <option value="">
+                {termsLoading ? "Loading terms..." : "No term assigned"}
+              </option>
+              {terms.map((t) => (
+                <option key={t.termId} value={t.termId}>
+                  {t.label}{t.isCurrent ? " (Current)" : ""}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="flex justify-end gap-3 pt-4 border-t border-gray-50">

@@ -700,7 +700,7 @@ export const facultyCourseExpertiseSchema = z.object({
 // ============================================================
 // SECTION SCHEMA
 // Section model: sectionId, curriculumId, semesterNumber,
-//                sectionLabel, enrollmentCount, shift,
+//                sectionLabel, enrollmentCount, shift, termId,
 //                isActive, createdAt
 // ============================================================
 
@@ -725,6 +725,16 @@ export const sectionSchema = z.object({
     .min(0, "Enrollment count cannot be negative")
     .default(0),
   shift: ShiftEnum.default("MORNING"),
+  // NEW (Planning redesign, Milestone 2) — optional so existing callers
+  // and legacy sections are unaffected. Set to associate a section with
+  // the academic term it belongs to; this is what lets the scheduling
+  // session's planning step know which sections to include.
+  termId: z
+    .number()
+    .int()
+    .positive("Term ID must be a positive integer")
+    .nullable()
+    .optional(),
 });
 
 export const sectionUpdateSchema = sectionSchema.partial().extend({
