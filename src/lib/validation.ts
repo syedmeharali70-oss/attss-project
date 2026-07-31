@@ -662,6 +662,14 @@ export const facultyWorkloadPolicySchema = z.object({
 export const facultyWorkloadPolicyUpdateSchema =
   facultyWorkloadPolicySchema.partial();
 
+// Bulk contract renewal — one new contractEnd applied to every listed faculty.
+export const facultyWorkloadPolicyBulkRenewSchema = z.object({
+  facultyIds: z
+    .array(z.number().int().positive())
+    .min(1, "Select at least one faculty member to renew"),
+  contractEnd: z.coerce.date(),
+});
+
 // ============================================================
 // FACULTY DEPARTMENT SCHEMA
 // FacultyDepartment model: facultyId, departmentId,
@@ -739,6 +747,22 @@ export const sectionSchema = z.object({
 
 export const sectionUpdateSchema = sectionSchema.partial().extend({
   isActive: z.boolean().optional(),
+});
+
+// Clone all of one term's sections into a different term — creates new
+// Section rows rather than moving the source term's existing rows.
+export const sectionCloneForTermSchema = z.object({
+  sourceTermId: z
+    .number()
+    .int()
+    .positive("Source term ID must be a positive integer"),
+  targetTermId: z
+    .number()
+    .int()
+    .positive("Target term ID must be a positive integer"),
+}).refine((data) => data.sourceTermId !== data.targetTermId, {
+  message: "Source and target term must be different",
+  path: ["targetTermId"],
 });
 
 // ============================================================
@@ -941,8 +965,8 @@ export const softConstraintConfigUpdateSchema =
 // ============================================================
 // SECTION COURSE ASSIGNMENT SCHEMA
 // SectionCourseAssignment model: assignmentId, sessionId,
-//   sectionId, courseId, facultyId, roomId, isElective,
-//   isRepeat, respectsFacultyPolicy, overrideNotes, createdAt
+//   sectionId, courseId, facultyId, roomId,
+//   respectsFacultyPolicy, overrideNotes, createdAt
 // ============================================================
 
 export const sectionCourseAssignmentSchema = z.object({
@@ -970,8 +994,6 @@ export const sectionCourseAssignmentSchema = z.object({
     .positive("Room ID must be a positive integer")
     .optional()
     .nullable(),
-  isElective: z.boolean().default(false),
-  isRepeat: z.boolean().default(false),
   respectsFacultyPolicy: z.boolean().default(true),
   overrideNotes: z
     .string()
@@ -998,8 +1020,6 @@ export const sectionCourseAssignmentUpdateSchema = z.object({
     .positive("Room ID must be a positive integer")
     .optional()
     .nullable(),
-  isElective:            z.boolean().optional(),
-  isRepeat:              z.boolean().optional(),
   respectsFacultyPolicy: z.boolean().optional(),
   overrideNotes: z
     .string()

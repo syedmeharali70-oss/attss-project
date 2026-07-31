@@ -18,7 +18,7 @@ import {
   BookOpen, GitMerge, CalendarCog, CalendarDays, Users,
   BadgeCheck, CalendarCheck, Building, DoorOpen, Layers,
   SlidersHorizontal, Clock, UserPlus, Calendar, User,
-  FileBarChart,
+  FileBarChart, Briefcase,
 } from "lucide-react";
 import type { AppRole } from "@/lib/auth/homeRoutes";
 
@@ -54,11 +54,12 @@ const ADMIN_NAV: readonly NavItem[] = [
   { label: "Faculty",              href: "/faculty",                    icon: Users           },
   { label: "Faculty Expertise",    href: "/faculty-course-expertise",   icon: BadgeCheck      },
   { label: "Availability",         href: "/faculty-availability",       icon: CalendarCheck   },
+  { label: "Faculty Workload",     href: "/faculty-workload",           icon: Briefcase       },
   { label: "Buildings",            href: "/buildings",                  icon: Building        },
   { label: "Rooms",                href: "/rooms",                      icon: DoorOpen        },
   { label: "Sections",             href: "/sections",                   icon: Layers          },
   { label: "Course Assignments",   href: "/section-course-assignments", icon: BookOpen        },
-  { label: "Constraint Config",    href: "/soft-constraint-configs",    icon: SlidersHorizontal },
+ // { label: "Constraint Config",    href: "/soft-constraint-configs",    icon: SlidersHorizontal },
   { label: "Time Slots",           href: "/time-slots",                 icon: Clock           },
   // User management — section label on first item
   { label: "Register User",        href: "/register",                   icon: UserPlus,       section: "User Management" },

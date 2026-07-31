@@ -659,9 +659,10 @@ export function singlePointCrossover(
  * plus O(1) for the three randomFrom draws.
  */
 export function mutateSingleGene(
-  gene:  Gene,
-  unit:  SchedulableUnit,
-  maps:  SchedulerMaps,
+  gene:       Gene,
+  unit:       SchedulableUnit,
+  maps:       SchedulerMaps,
+  occupancy:  LocalOccupancy,
 ): Gene {
   const facultyCandidates = maps.qualifiedFaculty.get(unit.courseId)    ?? [];
   const roomCandidates    = maps.roomCandidates.get(unit.id)             ?? [];
@@ -670,13 +671,29 @@ export function mutateSingleGene(
   const facultyId = randomFrom(facultyCandidates);
   const roomId    = randomFrom(roomCandidates);
 
-  // Prefer a slot this faculty is actually available for; fall back to the
-  // full pool only if none of the candidate slots are available for them.
+  // Three-tier fallback, from most to least constrained — never worse than
+  // the previous availability-only filter, since tier 2 below is exactly
+  // that filter unchanged:
+  //   1. Available for this faculty AND free of faculty/room/section
+  //      conflicts against every other gene currently in the chromosome
+  //      (occupancy is built by the caller excluding genes mutating this
+  //      pass — see mutateChromosome).
+  //   2. Available for this faculty (previous behaviour, unchanged).
+  //   3. Full candidate pool (previous last-resort fallback, unchanged).
+  const conflictFreeSlots = slotCandidates.filter((slot) =>
+    isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap) &&
+    !occupancy.facultySlots.get(facultyId)?.has(slot.slotId) &&
+    !occupancy.roomSlots.get(roomId)?.has(slot.slotId) &&
+    !occupancy.sectionSlots.get(unit.sectionId)?.has(slot.slotId),
+  );
   const availableSlots = slotCandidates.filter(
     (slot) => isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap),
   );
-  const slotPool = availableSlots.length > 0 ? availableSlots : slotCandidates;
-  const slotId   = randomFrom(slotPool).slotId;
+  const slotPool =
+    conflictFreeSlots.length > 0 ? conflictFreeSlots :
+    availableSlots.length    > 0 ? availableSlots    :
+    slotCandidates;
+  const slotId = randomFrom(slotPool).slotId;
 
   return {
     unitId:    gene.unitId,                        // ← never changes
@@ -711,10 +728,27 @@ export function mutateChromosome(
   maps:         SchedulerMaps,
   mutationRate: number,
 ): Chromosome {
+  // Decide which genes mutate first — needed before building occupancy,
+  // since a mutating gene's own current placement must not count as
+  // "occupied" against itself (it's about to be replaced).
+  const willMutate = chromosome.map(() => withProbability(mutationRate));
+
+  // Occupancy from every gene NOT mutating this pass — same LocalOccupancy
+  // shape findBestPlacement/commitPlacement already use, reused here rather
+  // than a new structure. Built once, in one pass; genes that mutate
+  // simultaneously in this same call don't see each other's new placement
+  // (see the file-level note on this operator's guarantees).
+  const occupancy = emptyLocalOccupancy();
+  chromosome.forEach((gene, i) => {
+    if (willMutate[i]) return; // excluded — about to be replaced
+    const unit = units[i];
+    addToSet(occupancy.facultySlots, gene.facultyId, gene.slotId);
+    addToSet(occupancy.roomSlots,    gene.roomId,    gene.slotId);
+    addToSet(occupancy.sectionSlots, unit.sectionId, gene.slotId);
+  });
+
   return chromosome.map((gene, i) =>
-    withProbability(mutationRate)
-      ? mutateSingleGene(gene, units[i], maps)
-      : gene,
+    willMutate[i] ? mutateSingleGene(gene, units[i], maps, occupancy) : gene,
   );
 }
 
@@ -898,6 +932,88 @@ export function applyElitism(
  *
  * Pure. O(P × U).
  */
+
+// ── Repair Operator ─────────────────────────────────────────────────────────────
+/**
+ * Detects and repairs FACULTY_DOUBLE_BOOKING, ROOM_DOUBLE_BOOKING, and
+ * SECTION_DOUBLE_BOOKING conflicts in a chromosome — intended to run
+ * immediately after crossover, before mutation. Crossover has no
+ * occupancy-awareness (singlePointCrossover is a pure array splice) and can
+ * combine two individually conflict-free parents into a conflicting child —
+ * a gene from parent A's prefix and a gene from parent B's suffix can end up
+ * sharing a faculty+slot, room+slot, or section+slot that existed in
+ * neither parent alone.
+ *
+ * Reuses existing detection (checkDoubleBookings, already used by fitness
+ * evaluation) and existing placement logic (findBestPlacement /
+ * commitPlacement, the same functions createGreedyChromosome uses to build
+ * a chromosome from scratch) rather than introducing any new scheduling
+ * logic — only the entry point (which genes need re-placing) is new.
+ *
+ * Targeted, not a rebuild: only genes appearing in a double-booking
+ * violation are touched. Every other gene — including one carrying some
+ * OTHER kind of violation this function doesn't address, e.g.
+ * FACULTY_UNAVAILABLE — is left completely untouched.
+ *
+ * Multiple conflicting genes are repaired one at a time, not all against
+ * the same frozen snapshot: `occupancy` is updated by commitPlacement as
+ * each repair commits, so a later repair in the same pass correctly avoids
+ * colliding with an earlier repair's NEW placement, not just the original
+ * pre-repair state.
+ *
+ * Not a 100% guarantee of zero double-bookings — see the file-level note
+ * on this operator's limits: findBestPlacement returns its best-scoring
+ * candidate even when no conflict-free option exists at all (a
+ * mathematically forced collision, distinct from the crossover-introduced
+ * kind this operator targets).
+ */
+export function repairChromosome(
+  chromosome: Chromosome,
+  input:      SchedulerInput,
+): Chromosome {
+  const { maps } = input;
+  const unitMap  = maps.unitMap;
+
+  const violations = checkDoubleBookings(chromosome, unitMap, maps.slotById);
+  const conflictingUnitIds = new Set(
+    violations
+      .filter((v) =>
+        v.violationType === V.FACULTY_DOUBLE_BOOKING ||
+        v.violationType === V.ROOM_DOUBLE_BOOKING ||
+        v.violationType === V.SECTION_DOUBLE_BOOKING,
+      )
+      .map((v) => v.geneUnitId),
+  );
+
+  if (conflictingUnitIds.size === 0) return chromosome; // nothing to repair
+
+  const repaired = [...chromosome]; // new array; commitPlacement writes into this, original untouched
+
+  // Occupancy from every NON-conflicting gene only — a conflicting gene's
+  // current placement is deliberately excluded here, since it's about to
+  // be replaced and shouldn't count as "occupied" against itself.
+  const occupancy = emptyLocalOccupancy();
+  for (const gene of repaired) {
+    if (conflictingUnitIds.has(gene.unitId)) continue;
+    const unit = unitMap.get(gene.unitId);
+    if (!unit) continue;
+    addToSet(occupancy.facultySlots, gene.facultyId, gene.slotId);
+    addToSet(occupancy.roomSlots,    gene.roomId,    gene.slotId);
+    addToSet(occupancy.sectionSlots, unit.sectionId, gene.slotId);
+  }
+
+  // Re-place each conflicting unit in turn — commitPlacement updates
+  // `occupancy` as it goes (see the docstring above for why this matters).
+  for (const unitId of conflictingUnitIds) {
+    const unit = unitMap.get(unitId);
+    if (!unit) continue; // defensive — chromosome and unitMap are built from the same units, should never miss
+    const placement = findBestPlacement(unit, occupancy, input);
+    commitPlacement(unit, placement, repaired, occupancy, input);
+  }
+
+  return repaired;
+}
+
 export function evolveOneGeneration(
   population: Population,
   fitnesses:  FitnessResult[],
@@ -934,6 +1050,10 @@ export function evolveOneGeneration(
         console.log(`[DEBUG][Stage2:Gen${debugGenLabel}:offspring${i}] after crossover, FACULTY_DOUBLE_BOOKING = ${count}`);
       }
     }
+
+    // Repair operator — fixes conflicts crossover may have introduced,
+    // before mutation runs. See repairChromosome's docstring above.
+    child = repairChromosome(child, input);
 
     // Mutation produces a new Chromosome array (mutateChromosome is pure).
     child = mutateChromosome(child, input.units, input.maps, mutationRate);

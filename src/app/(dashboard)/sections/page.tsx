@@ -15,7 +15,8 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import SectionFormModal from "@/components/sections/SectionFormModal";
-import { Layers, Plus, Trash2, Edit, AlertCircle } from "lucide-react";
+import CloneSectionsModal from "@/components/sections/CloneSectionsModal";
+import { Layers, Plus, Copy, Trash2, Edit, AlertCircle, CheckCircle2 } from "lucide-react";
 import { apiFetch } from "@/lib/apiFetch";
 
 interface Section {
@@ -50,6 +51,17 @@ export default function SectionsPage() {
   const [fetchError,      setFetchError]      = useState<string | null>(null);
   const [isModalOpen,     setIsModalOpen]     = useState(false);
   const [selectedSection, setSelectedSection] = useState<Section | null>(null);
+
+  // Clone Sections modal + toast (separate from fetchError above, which is
+  // for the initial page-load fetch, not for clone-specific feedback)
+  const [isCloneModalOpen, setIsCloneModalOpen] = useState(false);
+  const [cloneToast, setCloneToast] = useState<{ type: "success" | "error"; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!cloneToast) return;
+    const timer = setTimeout(() => setCloneToast(null), 5000);
+    return () => clearTimeout(timer);
+  }, [cloneToast]);
 
   const fetchSections = useCallback(async () => {
     setLoading(true);
@@ -129,14 +141,39 @@ export default function SectionsPage() {
             </p>
           </div>
         </div>
-        <button
-          onClick={() => { setSelectedSection(null); setIsModalOpen(true); }}
-          className="bg-[#3B96FF] text-white text-[13px] font-bold px-4 py-2.5 rounded-xl shadow-[0_4px_12px_rgba(59,150,255,0.15)] hover:bg-[#2585FA] transition-all flex items-center gap-2"
-        >
-          <Plus size={16} />
-          <span>Create Section</span>
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => setIsCloneModalOpen(true)}
+            className="bg-white text-gray-700 text-[13px] font-bold px-4 py-2.5 rounded-xl border border-gray-200 hover:bg-gray-50 transition-all flex items-center gap-2"
+          >
+            <Copy size={16} />
+            <span>Clone Sections</span>
+          </button>
+          <button
+            onClick={() => { setSelectedSection(null); setIsModalOpen(true); }}
+            className="bg-[#3B96FF] text-white text-[13px] font-bold px-4 py-2.5 rounded-xl shadow-[0_4px_12px_rgba(59,150,255,0.15)] hover:bg-[#2585FA] transition-all flex items-center gap-2"
+          >
+            <Plus size={16} />
+            <span>Create Section</span>
+          </button>
+        </div>
       </div>
+
+      {/* Clone Sections success/error toast */}
+      {cloneToast && (
+        <div
+          className={`flex items-start gap-2.5 p-3.5 rounded-xl text-[12px] font-medium border ${
+            cloneToast.type === "success"
+              ? "bg-emerald-50 text-emerald-600 border-emerald-100"
+              : "bg-red-50 text-red-600 border-red-100"
+          }`}
+        >
+          {cloneToast.type === "success"
+            ? <CheckCircle2 size={16} className="shrink-0 mt-0.5" />
+            : <AlertCircle size={16} className="shrink-0 mt-0.5" />}
+          <span>{cloneToast.message}</span>
+        </div>
+      )}
 
       {fetchError && (
         <div className="flex items-start gap-2.5 p-3.5 rounded-xl text-[12px] font-medium bg-red-50 text-red-600 border border-red-100">
@@ -267,6 +304,18 @@ export default function SectionsPage() {
         onClose={() => { setIsModalOpen(false); setSelectedSection(null); }}
         onSuccess={fetchSections}
         sectionToEdit={selectedSection}
+      />
+
+      <CloneSectionsModal
+        isOpen={isCloneModalOpen}
+        onClose={() => setIsCloneModalOpen(false)}
+        onSuccess={(sectionsCloned) => {
+          setCloneToast({
+            type:    "success",
+            message: `Successfully cloned ${sectionsCloned} section${sectionsCloned !== 1 ? "s" : ""} to the target term.`,
+          });
+          fetchSections();
+        }}
       />
     </div>
   );

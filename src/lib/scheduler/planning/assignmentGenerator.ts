@@ -162,19 +162,19 @@ export async function generateMissingAssignments(
 
   const curriculumCourses = await prisma.curriculumCourse.findMany({
     where:  { curriculumId: { in: curriculumIds } },
-    select: { curriculumId: true, courseId: true, semesterNumber: true, isElective: true },
+    select: { curriculumId: true, courseId: true, semesterNumber: true },
   });
 
-  // Index: (curriculumId, semesterNumber) → [{ courseId, isElective }]
+  // Index: (curriculumId, semesterNumber) → [{ courseId }]
   // No deduplication needed here: CurriculumCourse has @@id([curriculumId,
   // courseId]) — a composite primary key — so MySQL structurally cannot
   // store two rows with the same (curriculumId, courseId) pair. This
   // query can never return a duplicate (curriculumId, courseId) tuple.
-  const coursesByCurriculumSemester = new Map<string, { courseId: number; isElective: boolean }[]>();
+  const coursesByCurriculumSemester = new Map<string, { courseId: number }[]>();
   for (const cc of curriculumCourses) {
     const key = `${cc.curriculumId}:${cc.semesterNumber}`;
     const arr = coursesByCurriculumSemester.get(key) ?? [];
-    arr.push({ courseId: cc.courseId, isElective: cc.isElective });
+    arr.push({ courseId: cc.courseId });
     coursesByCurriculumSemester.set(key, arr);
   }
 
@@ -195,7 +195,6 @@ export async function generateMissingAssignments(
     sessionId:  number;
     sectionId:  number;
     courseId:   number;
-    isElective: boolean;
     source:     'AUTO';
   }[] = [];
 
@@ -220,7 +219,6 @@ export async function generateMissingAssignments(
           sessionId,
           sectionId:  section.sectionId,
           courseId:   course.courseId,
-          isElective: course.isElective,
           source:     'AUTO',
         });
       }

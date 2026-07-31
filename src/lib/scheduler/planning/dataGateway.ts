@@ -56,8 +56,6 @@ export interface SchedulerRawData {
     courseId:               number;
     facultyId:              number | null;
     roomId:                 number | null;
-    isElective:             boolean;
-    isRepeat:               boolean;
     respectsFacultyPolicy:  boolean;
     overrideNotes:          string | null;
   }[];
@@ -185,8 +183,6 @@ export async function fetchSchedulerRawData(sessionId: number): Promise<Schedule
         courseId:              true,
         facultyId:             true,
         roomId:                true,
-        isElective:            true,
-        isRepeat:              true,
         respectsFacultyPolicy: true,
         overrideNotes:         true,
       },

@@ -505,7 +505,12 @@ model Section {
   sectionCourseAssignments SectionCourseAssignment[]
   timetableVersionEntries  TimetableVersionEntry[]
 
-  @@unique([curriculumId, semesterNumber, sectionLabel], map: "uq_section")
+  // termId is part of this constraint (not just curriculumId/semesterNumber/
+  // sectionLabel) so the same section identity — e.g. "Semester 1 Section A"
+  // for a given curriculum — can exist independently per term. Without this,
+  // cloning a term's sections forward would collide with the original term's
+  // rows on this exact key.
+  @@unique([curriculumId, semesterNumber, sectionLabel, termId], map: "uq_section")
   @@index([curriculumId, semesterNumber], map: "ix_section_semester")
   @@index([termId], map: "ix_section_term")
   @@map("sections")
@@ -638,8 +643,6 @@ model SectionCourseAssignment {
   courseId            Int      @map("course_id")
   facultyId           Int?     @map("faculty_id")
   roomId              Int?     @map("room_id")
-  isElective          Boolean  @default(false) @map("is_elective")
-  isRepeat            Boolean  @default(false) @map("is_repeat")
   respectsFacultyPolicy Boolean @default(true) @map("respects_faculty_policy")
   overrideNotes       String?  @map("override_notes") @db.VarChar(255)
   // ── NEW (Planning redesign, Milestone 1) ──────────────────

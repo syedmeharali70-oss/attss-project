@@ -53,8 +53,6 @@ interface SectionCourseAssignment {
   courseId:              number;
   facultyId:             number | null;
   roomId:                number | null;
-  isElective:            boolean;
-  isRepeat:              boolean;
   respectsFacultyPolicy: boolean;
   overrideNotes:         string | null;
 }
@@ -80,8 +78,6 @@ export default function SectionCourseAssignmentFormModal({
     courseId:              0,
     facultyId:             "" as string,
     roomId:                "" as string,
-    isElective:            false,
-    isRepeat:              false,
     respectsFacultyPolicy: true,
     overrideNotes:         "",
   });
@@ -153,15 +149,13 @@ export default function SectionCourseAssignmentFormModal({
         courseId:              assignmentToEdit.courseId,
         facultyId:             assignmentToEdit.facultyId != null ? String(assignmentToEdit.facultyId) : "",
         roomId:                assignmentToEdit.roomId    != null ? String(assignmentToEdit.roomId)    : "",
-        isElective:            assignmentToEdit.isElective,
-        isRepeat:              assignmentToEdit.isRepeat,
         respectsFacultyPolicy: assignmentToEdit.respectsFacultyPolicy,
         overrideNotes:         assignmentToEdit.overrideNotes ?? "",
       });
     } else {
       setFormData({
         sessionId: defaultSessionId ?? 0, sectionId: 0, courseId: 0,
-        facultyId: "", roomId: "", isElective: false, isRepeat: false,
+        facultyId: "", roomId: "",
         respectsFacultyPolicy: true, overrideNotes: "",
       });
     }
@@ -217,8 +211,6 @@ export default function SectionCourseAssignmentFormModal({
       ? {
           facultyId:             formData.facultyId === "" ? null : Number(formData.facultyId),
           roomId:                formData.roomId    === "" ? null : Number(formData.roomId),
-          isElective:            formData.isElective,
-          isRepeat:              formData.isRepeat,
           respectsFacultyPolicy: formData.respectsFacultyPolicy,
           overrideNotes:         formData.overrideNotes.trim() || null,
         }
@@ -228,8 +220,6 @@ export default function SectionCourseAssignmentFormModal({
           courseId:              Number(formData.courseId),
           facultyId:             formData.facultyId === "" ? null : Number(formData.facultyId),
           roomId:                formData.roomId    === "" ? null : Number(formData.roomId),
-          isElective:            formData.isElective,
-          isRepeat:              formData.isRepeat,
           respectsFacultyPolicy: formData.respectsFacultyPolicy,
           overrideNotes:         formData.overrideNotes.trim() || null,
         };
@@ -417,8 +407,6 @@ export default function SectionCourseAssignmentFormModal({
           {/* Policy flags */}
           <div className="space-y-2">
             {[
-              { key: "isElective",            label: "Elective course",                  desc: "Student may opt out of this course" },
-              { key: "isRepeat",              label: "Repeat course",                    desc: "Student is repeating a previously failed course" },
               { key: "respectsFacultyPolicy", label: "Respects faculty workload policy", desc: "Uncheck to override workload limits for this assignment" },
             ].map(({ key, label, desc }) => (
               <label

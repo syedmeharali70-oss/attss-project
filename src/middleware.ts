@@ -17,6 +17,7 @@ const publicRoutes = [
 // Values list the roles permitted to access that prefix.
 const routeAccess: Record<string, string[]> = {
   '/api/admin':                  ['ADMIN'],
+  '/api/faculty-workload-policy': ['ADMIN'],
   '/api/faculty':                ['ADMIN', 'FACULTY'],
   '/api/student':                ['ADMIN', 'FACULTY', 'STUDENT'],
   '/api/generate':               ['ADMIN'],

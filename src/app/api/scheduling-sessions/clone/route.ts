@@ -15,6 +15,21 @@
  * The target session MUST already exist before calling this endpoint.
  * This endpoint never creates sessions; it only populates an existing one.
  *
+ * ── Cross-term cloning ─────────────────────────────────────────────────────────
+ * If the source and target sessions belong to different terms, sectionIds
+ * are resolved to the target term's counterpart sections via the shared
+ * (curriculumId, semesterNumber, sectionLabel) identity, rather than reused
+ * directly — the source term's exact sectionIds would otherwise reference
+ * the wrong term's sections entirely. This is the intended second step of
+ * the "initialize a new term" workflow: first POST
+ * /api/sections/clone-for-term to create the target term's sections, then
+ * this endpoint to bring the assignment structure forward onto them. An
+ * assignment whose section has no counterpart in the target term (e.g. the
+ * target term's sections were never cloned from this source term) is
+ * skipped, the same way an inactive/missing section already was. When
+ * source and target share the same term, sectionIds are used as-is —
+ * unchanged from before this capability existed.
+ *
  * ── Milestone 7 (Planning redesign): upsert semantics ───────────────────────
  * Previously this endpoint was insert-only and REQUIRED the target session
  * to have zero existing assignments before cloning could proceed at all
@@ -121,7 +136,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       }),
       prisma.schedulingSession.findUnique({
         where:  { sessionId: targetSessionId },
-        select: { sessionId: true, status: true },
+        select: { sessionId: true, status: true, termId: true },
       }),
     ]);
 
@@ -167,6 +182,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       );
     }
 
+    // ── 6b. Detect cross-term cloning ───────────────────────────────────────
+    // Sections are term-specific (see Section.termId's schema comment) — a
+    // source session's assignments reference sections belonging to the
+    // source term. If the target session belongs to a DIFFERENT term, those
+    // exact sectionIds are almost certainly wrong for the target (they'd
+    // reference the source term's sections, not the target term's), so each
+    // one must be resolved to its counterpart in the target term via the
+    // shared (curriculumId, semesterNumber, sectionLabel) identity — see the
+    // resolution step inside the transaction below. If both sessions share
+    // the same term, sectionIds are used as-is, exactly as before this change.
+    const isCrossTerm = sourceSession.termId !== targetSession.termId;
+
     // ── 7. Execute clone in a single transaction ──────────────────────────
     // Milestone 7: the previous "target must be empty" guard has been
     // removed — see file header. Upsert semantics below make it safe (and
@@ -188,8 +215,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             courseId:              true,
             facultyId:             true,
             roomId:                true,
-            isElective:            true,
-            isRepeat:              true,
             respectsFacultyPolicy: true,
             overrideNotes:         true,
           },
@@ -219,7 +244,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           const [sections, courses, faculties, rooms] = await Promise.all([
             tx.section.findMany({
               where:  { sectionId: { in: sectionIds } },
-              select: { sectionId: true, curriculumId: true, isActive: true },
+              select: { sectionId: true, curriculumId: true, semesterNumber: true, sectionLabel: true, isActive: true },
             }),
             tx.course.findMany({
               where:  { courseId: { in: courseIds } },
@@ -239,9 +264,45 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
               : Promise.resolve([]),
           ]);
 
+          // ── Cross-term section resolution ─────────────────────────────────
+          // Only needed when source and target sessions belong to different
+          // terms (isCrossTerm, computed before the transaction). Maps each
+          // source section to its counterpart in the target term via the
+          // shared (curriculumId, semesterNumber, sectionLabel) identity —
+          // the same identity /api/sections/clone-for-term preserves when it
+          // creates the target term's sections. A source section with no
+          // matching target-term counterpart (e.g. the target term was never
+          // cloned from this source term, or was cloned from a different one)
+          // has no entry in this map and its assignment is skipped below,
+          // the same way an inactive/missing section already is.
+          const sectionIdMap = new Map<number, number>();
+          if (isCrossTerm) {
+            const targetTermSections = await tx.section.findMany({
+              where:  { termId: targetSession.termId },
+              select: { sectionId: true, curriculumId: true, semesterNumber: true, sectionLabel: true, isActive: true },
+            });
+            const targetByIdentity = new Map(
+              targetTermSections
+                .filter((s) => s.isActive)
+                .map((s) => [`${s.curriculumId}:${s.semesterNumber}:${s.sectionLabel}`, s.sectionId]),
+            );
+            for (const s of sections) {
+              const targetSectionId = targetByIdentity.get(
+                `${s.curriculumId}:${s.semesterNumber}:${s.sectionLabel}`,
+              );
+              if (targetSectionId !== undefined) {
+                sectionIdMap.set(s.sectionId, targetSectionId);
+              }
+            }
+          }
+
           // Step 3B: Now that sections are resolved, derive their curriculumIds.
           // CurriculumCourse and FacultyCourseExpertise depend on section data
-          // so they must be fetched after Step 3A completes.
+          // so they must be fetched after Step 3A completes. Uses the SOURCE
+          // section's curriculumId regardless of isCrossTerm — curriculum is
+          // not term-specific, so the source and its target-term counterpart
+          // always share the same curriculumId by construction (see
+          // /api/sections/clone-for-term, which copies curriculumId as-is).
           const activeCurriculumIds = [...new Set(
             sections.filter((s) => s.isActive).map((s) => s.curriculumId),
           )];
@@ -304,8 +365,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             courseId:              number;
             facultyId:             number | null;
             roomId:                number | null;
-            isElective:            boolean;
-            isRepeat:              boolean;
             respectsFacultyPolicy: boolean;
             overrideNotes:         string | null;
             source:                'COPY';
@@ -315,8 +374,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             assignmentId:          number;
             facultyId:             number | null;
             roomId:                number | null;
-            isElective:            boolean;
-            isRepeat:              boolean;
             respectsFacultyPolicy: boolean;
             overrideNotes:         string | null;
           }> = [];
@@ -327,6 +384,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
             // ── SKIP: section inactive or missing ─────────────────────────
             if (!section || !section.isActive) {
+              assignmentsSkipped++;
+              continue;
+            }
+
+            // ── SKIP: no resolvable section in the target term ────────────
+            // Same-term clones use the source sectionId unchanged, exactly
+            // as before this change. Cross-term clones require a mapped
+            // counterpart (see "Cross-term section resolution" above) — if
+            // none exists, this assignment can't be written to a section
+            // that doesn't exist in the target term.
+            const resolvedSectionId = isCrossTerm ? sectionIdMap.get(a.sectionId) : a.sectionId;
+            if (resolvedSectionId === undefined) {
               assignmentsSkipped++;
               continue;
             }
@@ -363,7 +432,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             }
 
             // ── Route: insert / update / skip-manual (Milestone 7) ────────
-            const existingTarget = existingByKey.get(`${a.sectionId}:${a.courseId}`);
+            const existingTarget = existingByKey.get(`${resolvedSectionId}:${a.courseId}`);
 
             if (existingTarget && existingTarget.source === 'MANUAL') {
               // Never overwritten, never downgraded back to COPY.
@@ -377,8 +446,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                 assignmentId:          existingTarget.assignmentId,
                 facultyId:             resolvedFacultyId,
                 roomId:                resolvedRoomId,
-                isElective:            a.isElective,
-                isRepeat:              a.isRepeat,
                 respectsFacultyPolicy: a.respectsFacultyPolicy,
                 overrideNotes:         a.overrideNotes,
               });
@@ -387,12 +454,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
             toInsert.push({
               sessionId:             targetSessionId,
-              sectionId:             a.sectionId,
+              sectionId:             resolvedSectionId,
               courseId:              a.courseId,
               facultyId:             resolvedFacultyId,
               roomId:                resolvedRoomId,
-              isElective:            a.isElective,
-              isRepeat:              a.isRepeat,
               respectsFacultyPolicy: a.respectsFacultyPolicy,
               overrideNotes:         a.overrideNotes,
               source:                'COPY',
@@ -420,8 +485,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
               data: {
                 facultyId:             u.facultyId,
                 roomId:                u.roomId,
-                isElective:            u.isElective,
-                isRepeat:              u.isRepeat,
                 respectsFacultyPolicy: u.respectsFacultyPolicy,
                 overrideNotes:         u.overrideNotes,
                 source:                'COPY',

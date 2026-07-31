@@ -37,7 +37,9 @@ export type AuditEntityType =
   | 'timetable_entry'
   | 'scheduling_session'
   | 'published_timetable'
-  | 'timetable_version';
+  | 'timetable_version'
+  | 'academic_term'
+  | 'faculty_workload_policy';
 
 /**
  * The action performed on the entity.

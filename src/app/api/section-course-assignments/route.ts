@@ -274,8 +274,6 @@ export async function POST(request: NextRequest) {
           courseId:              data.courseId,
           facultyId:             data.facultyId ?? null,
           roomId:                data.roomId    ?? null,
-          isElective:            data.isElective,
-          isRepeat:              data.isRepeat,
           respectsFacultyPolicy: data.respectsFacultyPolicy,
           overrideNotes:         data.overrideNotes ?? null,
         },
@@ -393,10 +391,9 @@ export async function PUT(request: NextRequest) {
     // these three fields is touched — regardless of the row's current
     // source (AUTO, COPY, or already MANUAL) — source flips to MANUAL.
     // This is a one-way transition: nothing in this codebase ever moves a
-    // row's source back to AUTO or COPY once it becomes MANUAL. isElective,
-    // isRepeat, and respectsFacultyPolicy are metadata/policy flags, not
-    // evidence of a faculty/room override decision, so editing only those
-    // does not flip source.
+    // row's source back to AUTO or COPY once it becomes MANUAL.
+    // respectsFacultyPolicy is a policy flag, not evidence of a faculty/room
+    // override decision, so editing only that does not flip source.
     const touchesOverrideFields =
       patch.facultyId     !== undefined ||
       patch.roomId        !== undefined ||
@@ -407,8 +404,6 @@ export async function PUT(request: NextRequest) {
       data: {
         ...(patch.facultyId            !== undefined && { facultyId:            patch.facultyId ?? null }),
         ...(patch.roomId               !== undefined && { roomId:               patch.roomId    ?? null }),
-        ...(patch.isElective           !== undefined && { isElective:           patch.isElective }),
-        ...(patch.isRepeat             !== undefined && { isRepeat:             patch.isRepeat }),
         ...(patch.respectsFacultyPolicy !== undefined && { respectsFacultyPolicy: patch.respectsFacultyPolicy }),
         ...(patch.overrideNotes        !== undefined && { overrideNotes:        patch.overrideNotes ?? null }),
         ...(touchesOverrideFields && { source: 'MANUAL' }),

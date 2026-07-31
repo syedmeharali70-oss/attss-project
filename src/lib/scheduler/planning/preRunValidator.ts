@@ -276,7 +276,7 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
     }),
     prisma.faculty.findMany({
       where:  { isActive: true },
-      select: { facultyId: true, maxWeeklyHours: true, isActive: true },
+      select: { facultyId: true, fullName: true, maxWeeklyHours: true, isActive: true },
     }),
   ]);
 
@@ -336,12 +336,54 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
   const effectiveWorkload = resolveEffectiveWorkload(rawFaculty, workloadPolicies, academicTerm.startDate);
   const qualifiedFaculty  = resolveQualifiedFaculty(requiredCourseIds, rawExpertise, effectiveWorkload);
 
-  // ── Check: faculty expertise ──────────────────────────────────────────────
+  // ── Check: faculty expertise / contract expiry ────────────────────────────
+  // A course can have zero qualified faculty for two entirely different
+  // reasons: no FacultyCourseExpertise row exists at all, or expertise rows
+  // exist but every one of those faculty has an expired contract for this
+  // specific term (resolveQualifiedFaculty excludes them — see
+  // dataGateway.ts). These require different admin actions (add expertise
+  // vs. renew a contract), so they're computed and reported separately —
+  // a course is never double-counted across both messages below.
   const coursesMissingFaculty = requiredCourseIds.filter(
     (id) => (qualifiedFaculty.get(id) ?? []).length === 0,
   );
-  if (coursesMissingFaculty.length > 0) {
-    const labels = coursesMissingFaculty
+
+  const fullNameById = new Map(rawFaculty.map((f) => [f.facultyId, (f as { fullName: string }).fullName]));
+  const expertiseByCourseRaw = new Map<number, number[]>();
+  for (const e of rawExpertise) {
+    const arr = expertiseByCourseRaw.get(e.courseId) ?? [];
+    arr.push(e.facultyId);
+    expertiseByCourseRaw.set(e.courseId, arr);
+  }
+
+  // Grouped by faculty member, not by course, since one expired contract
+  // can affect several required courses simultaneously.
+  const coursesByExpiredFaculty = new Map<number, Set<number>>(); // facultyId -> affected courseIds
+  const contractExpiryCourseIds = new Set<number>();
+  for (const courseId of coursesMissingFaculty) {
+    const expertsForCourse = expertiseByCourseRaw.get(courseId) ?? [];
+    if (expertsForCourse.length === 0) continue; // genuinely no expertise at all
+
+    const allExpired = expertsForCourse.every(
+      (facultyId) => effectiveWorkload.get(facultyId)?.contractExpired === true,
+    );
+    if (!allExpired) continue; // some other reason (e.g. inactive faculty) — leave to the generic message
+
+    contractExpiryCourseIds.add(courseId);
+    for (const facultyId of expertsForCourse) {
+      const set = coursesByExpiredFaculty.get(facultyId) ?? new Set<number>();
+      set.add(courseId);
+      coursesByExpiredFaculty.set(facultyId, set);
+    }
+  }
+
+  // Generic "no coverage at all" message — excludes courses already
+  // explained by contract expiry above, so nothing is reported twice.
+  const genuinelyUncoveredCourses = coursesMissingFaculty.filter(
+    (id) => !contractExpiryCourseIds.has(id),
+  );
+  if (genuinelyUncoveredCourses.length > 0) {
+    const labels = genuinelyUncoveredCourses
       .slice(0, 5)
       .map((id) => courseMap.get(id)?.code ?? `#${id}`)
       .join(', ');
@@ -349,10 +391,32 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
       severity:            'blocking',
       category:            'faculty',
       message:
-        `${coursesMissingFaculty.length} required course(s) have no qualified, active faculty: ` +
-        `${labels}${coursesMissingFaculty.length > 5 ? ', ...' : ''}.`,
+        `${genuinelyUncoveredCourses.length} required course(s) have no qualified, active faculty: ` +
+        `${labels}${genuinelyUncoveredCourses.length > 5 ? ', ...' : ''}.`,
       suggestedAction:     'Add FacultyCourseExpertise entries or activate faculty for the affected course(s).',
-      affectedEntityCount: coursesMissingFaculty.length,
+      affectedEntityCount: genuinelyUncoveredCourses.length,
+    });
+  }
+
+  // Contract-expiry-specific messages, one per affected faculty member.
+  for (const [facultyId, affectedCourseIds] of coursesByExpiredFaculty) {
+    const facultyName  = fullNameById.get(facultyId) ?? `Faculty #${facultyId}`;
+    const contractEnd  = workloadPolicies.find((p) => p.facultyId === facultyId)?.contractEnd ?? null;
+    const courseLabels = Array.from(affectedCourseIds)
+      .slice(0, 5)
+      .map((id) => courseMap.get(id)?.code ?? `#${id}`)
+      .join(', ');
+    issues.push({
+      severity: 'blocking',
+      category: 'faculty',
+      message:
+        `${facultyName}'s contract expired` +
+        (contractEnd ? ` on ${contractEnd.toISOString().slice(0, 10)}` : '') +
+        `, affecting ${affectedCourseIds.size} required course(s): ` +
+        `${courseLabels}${affectedCourseIds.size > 5 ? ', ...' : ''}.`,
+      suggestedAction:     `Renew ${facultyName}'s contract before scheduling this term.`,
+      affectedEntityCount: affectedCourseIds.size,
+      affectedEntity:      { type: 'faculty', id: facultyId, label: facultyName },
     });
   }
 

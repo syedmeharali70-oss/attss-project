@@ -794,7 +794,6 @@ async function main() {
           sectionId:  section.sectionId,
           courseId,
           facultyId:  assignedFacultyId ?? undefined,
-          isElective: code === 'CS-705' || code === 'CS-804',
         },
       });
       assignmentTotal++;
@@ -1294,7 +1293,6 @@ async function main() {
           sectionId:  section.sectionId,
           courseId,
           facultyId:  assignedFacultyId ?? undefined,
-          isElective: code === 'SE-705' || code === 'SE-804',
         },
       });
       seAssignmentTotal++;
