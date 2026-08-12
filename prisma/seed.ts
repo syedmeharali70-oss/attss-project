@@ -153,39 +153,61 @@ async function main() {
   }
   console.log('   Buildings and rooms created.');
 
-  // ── 8. Time Slots (Mon–Fri, 3-hour blocks: 08:00, 11:00, 14:00) ─────────────
+  // ── 8. Time Slots — atomic 30-minute grid (Mon–Sat, 08:00–20:00) ────────────
+  // Atomic-slot architecture: every active TimeSlot is now exactly 30
+  // minutes. A schedulable unit needing 60/90/120/150/180 minutes is placed
+  // into a "composite window" of 2/3/4/5/6 consecutive same-day atomic
+  // slots at scheduling time (see loader.ts's WINDOW_SIZES) — the database
+  // itself never contains overlapping slot rows of different durations,
+  // which is what keeps conflict detection correct (see checkDoubleBookings
+  // in constraints.ts). Changed from the prior 60-minute grid specifically
+  // so a 90-minute session (durationMins=90) is representable at all — 90
+  // is not divisible by 60, so no whole number of 60-min atomic slots could
+  // ever sum to it; 3 consecutive 30-min slots do.
+  //
+  // Extended from 08:00-17:00 to 08:00-20:00 so EVENING sections (hard
+  // shift rule: start >= 15:00, enforced in engine.ts via
+  // isWindowCompatibleWithShift) have somewhere to actually run a 2h or 3h
+  // session. Under the old 17:00 close, a 180-min EVENING session had NO
+  // valid window at all (15:00+180min=18:00, past closing) — this is what
+  // fixes that. The grid is still a single uniform run of 30-min atomic
+  // slots, not a separate/mixed-granularity evening block — a 3h EVENING
+  // session starting at 17:00 now correctly reaches 20:00 as 6 consecutive
+  // atomic slots, the same composite-window mechanism as any other duration.
   const days: ('Monday'|'Tuesday'|'Wednesday'|'Thursday'|'Friday'|'Saturday')[] =
     ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
-  const periods = [
-    { start: '08:00', end: '11:00', label: '08:00–11:00' },
-    { start: '11:00', end: '14:00', label: '11:00–14:00' },
-    { start: '14:00', end: '17:00', label: '14:00–17:00' },
-  ];
+  const atomicHours   = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]; // 08:00 ... 19:00 — 12 hour marks/day
+  const atomicMinutes = [0, 30]; // each hour mark splits into :00 and :30 — 24 atomic slots/day
   for (const day of days) {
-    for (const p of periods) {
-      const [sh, sm] = p.start.split(':').map(Number);
-      const [eh, em] = p.end.split(':').map(Number);
-      const startDt  = new Date(0); startDt.setUTCHours(sh, sm, 0, 0);
-      const endDt    = new Date(0); endDt.setUTCHours(eh, em, 0, 0);
-      await prisma.timeSlot.create({
-        data: {
-          dayOfWeek:    day,
-          startTime:    startDt,
-          endTime:      endDt,
-          slotLabel:    `${day} ${p.label}`,
-          durationMins: 180,
-          isActive:     true,
-        },
-      });
+    for (const h of atomicHours) {
+      for (const m of atomicMinutes) {
+        const startDt = new Date(0); startDt.setUTCHours(h, m, 0, 0);
+        const endDt   = new Date(0);
+        // 30 minutes later — handles the :30 -> next hour :00 rollover correctly
+        const endTotalMins = h * 60 + m + 30;
+        endDt.setUTCHours(Math.floor(endTotalMins / 60), endTotalMins % 60, 0, 0);
+        const label = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}–` +
+                      `${String(Math.floor(endTotalMins / 60)).padStart(2, '0')}:${String(endTotalMins % 60).padStart(2, '0')}`;
+        await prisma.timeSlot.create({
+          data: {
+            dayOfWeek:    day,
+            startTime:    startDt,
+            endTime:      endDt,
+            slotLabel:    `${day} ${label}`,
+            durationMins: 30,
+            isActive:     true,
+          },
+        });
+      }
     }
   }
-  console.log('   Time slots created (18 slots × 3h).');
+  console.log('   Time slots created (144 atomic 30-min slots: 24/day × 6 days, 08:00-20:00).');
 
   // ── 9. Course Session Rules ───────────────────────────────────────────────────
   // All courses: pure_theory, 3 credit theory, 0 lab, 1 session/week, 180 min, any room
   // Lab courses (DLD, CO&AL, DB): hybrid, 2 theory + 1 lab, 1 theory + 1 lab session
   //
-  // Rule 1 — pure theory (3-0): 1 theory session × 180 min
+  // Rule 1 — pure theory (3-0): 1 theory session × 180 min (6 atomic slots)
   await prisma.courseSessionRule.create({
     data: {
       courseType:      'pure_theory',
@@ -197,7 +219,7 @@ async function main() {
       roomTypeRequired: 'any',
     },
   });
-  // Rule 2 — hybrid theory component (2-1): 1 theory session × 120 min
+  // Rule 2 — hybrid theory component (2-1): 1 theory session × 180 min (6 atomic slots)
   await prisma.courseSessionRule.create({
     data: {
       courseType:      'hybrid',
@@ -209,7 +231,9 @@ async function main() {
       roomTypeRequired: 'lecture_hall',
     },
   });
-  // Rule 3 — hybrid lab component (2-1): 1 lab session × 180 min
+  // Rule 3 — hybrid lab component (2-1): 1 lab session × 60 min (2 atomic slots)
+  // Corrected: was incorrectly 180 min — the intended academic rule is
+  // 3h theory + 1h lab = 4h/week total for a hybrid course, not 6h.
   await prisma.courseSessionRule.create({
     data: {
       courseType:      'hybrid',
@@ -217,11 +241,13 @@ async function main() {
       creditLab:       1,
       entryType:       'lab',
       sessionsPerWeek: 1,
-      durationMins:    180,
+      durationMins:    60,
       roomTypeRequired: 'lab',
     },
   });
-  // Rule 4 — short_course (2-0): 1 theory session × 180 min
+  // Rule 4 — short_course (2-0): 1 theory session × 120 min (4 atomic slots)
+  // Corrected: was incorrectly 180 min — 2T credits means 120 minutes/week,
+  // not 180.
   // Backfill: HUM-101 and HUM-201 are typed short_course but no matching
   // rule existed, so the scheduler had no CourseSessionRule to look up for
   // either course.
@@ -232,11 +258,11 @@ async function main() {
       creditLab:        0,
       entryType:        'theory',
       sessionsPerWeek:  1,
-      durationMins:     180,
+      durationMins:     120,
       roomTypeRequired: 'any',
     },
   });
-  console.log('   Course session rules created.');
+  console.log('   Course session rules created (pure_theory=180, hybrid theory=180+lab=60, short_course=120).');
 
   // ── 10. Courses ──────────────────────────────────────────────────────────────
   // Format: code, name, creditTheory, creditLab, courseType
@@ -526,7 +552,7 @@ async function main() {
   // pattern already used for Maria Mirza teaching HUM-601 alongside her CS
   // courses). Imran's HUM-101 entry is applied here (BSCS phase); Iqra's
   // HUM-201 entry is applied later, alongside the other BSSE-side dilutions
-  // (she's a BSSE faculty member, not created until Step 22 — applying her
+  // (she's a BSSE faculty member, not created until Step 22, so applying her
   // entry here would reference a faculty record that doesn't exist yet).
   // This means Iqra helps split BSSE's 3 HUM-201 sections specifically, not
   // BSCS's — BSCS's 3 HUM-201 sections remain with Amna alone. Hassan
@@ -1102,6 +1128,168 @@ async function main() {
   }
   console.log('   SE-side rebalancing expertise entries created (SE-402/SE-302/SE-504).');
 
+  // ── 23c. Capacity Expansion — Option B (Faculty Workload bottleneck fix) ────
+  // Adds 4 Permanent + 18 Visiting + 10 Contractual = 32 faculty, targeted
+  // specifically at the courses identified as expertise bottlenecks:
+  // MATH-101/201/301/501, CS-202/303, and the broader "exactly-2-qualified"
+  // tier (Networks, Security, HCI, FYP, DB/Web, QA, Architecture, PM,
+  // English/Humanities, general CS/SE foundations). Numbering continues
+  // where SE left off: EMP-012+, VIS-011+, CON-007+.
+  const capacityFacultySpecs: FacultySpec[] = [
+    // Permanent — Math cluster + CS-202/303 (the two headline concentration risks)
+    { email: 'sana.baloch@smiu.edu.pk',    name: 'Dr. Sana Baloch',    code: 'EMP-012', type: 'permanent', designation: 'Assistant Professor', maxWeekly: 20 },
+    { email: 'farhan.qazi@smiu.edu.pk',    name: 'Dr. Farhan Qazi',    code: 'EMP-013', type: 'permanent', designation: 'Associate Professor', maxWeekly: 20 },
+    { email: 'mehwish.arain@smiu.edu.pk',  name: 'Dr. Mehwish Arain',  code: 'EMP-014', type: 'permanent', designation: 'Assistant Professor', maxWeekly: 20 },
+    { email: 'saad.leghari@smiu.edu.pk',   name: 'Mr. Saad Leghari',   code: 'EMP-015', type: 'permanent', designation: 'Lecturer',            maxWeekly: 20 },
+
+    // Visiting (18)
+    { email: 'ali.samo@smiu.edu.pk',       name: 'Mr. Ali Samo',       code: 'VIS-011', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'hira.malik@smiu.edu.pk',     name: 'Ms. Hira Malik',     code: 'VIS-012', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'usama.khan@smiu.edu.pk',     name: 'Mr. Usama Khan',     code: 'VIS-013', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'sadia.rehman@smiu.edu.pk',   name: 'Ms. Sadia Rehman',   code: 'VIS-014', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'bilal.shaikh@smiu.edu.pk',   name: 'Mr. Bilal Shaikh',   code: 'VIS-015', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'nimra.solangi@smiu.edu.pk',  name: 'Ms. Nimra Solangi',  code: 'VIS-016', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'faizan.abbasi@smiu.edu.pk',  name: 'Mr. Faizan Abbasi',  code: 'VIS-017', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'amber.junejo@smiu.edu.pk',   name: 'Ms. Amber Junejo',   code: 'VIS-018', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'zohaib.memon@smiu.edu.pk',   name: 'Mr. Zohaib Memon',   code: 'VIS-019', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'komal.chandio@smiu.edu.pk',  name: 'Ms. Komal Chandio',  code: 'VIS-020', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'asad.talpur@smiu.edu.pk',    name: 'Mr. Asad Talpur',    code: 'VIS-021', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'rida.hussain@smiu.edu.pk',   name: 'Ms. Rida Hussain',   code: 'VIS-022', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'danyal.khoso@smiu.edu.pk',   name: 'Mr. Danyal Khoso',   code: 'VIS-023', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'mahnoor.brohi@smiu.edu.pk',  name: 'Ms. Mahnoor Brohi',  code: 'VIS-024', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'haris.laghari@smiu.edu.pk',  name: 'Mr. Haris Laghari',  code: 'VIS-025', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'sana.abro@smiu.edu.pk',      name: 'Ms. Sana Abro',      code: 'VIS-026', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'talha.rind@smiu.edu.pk',     name: 'Mr. Talha Rind',     code: 'VIS-027', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+    { email: 'ayesha.magsi@smiu.edu.pk',   name: 'Ms. Ayesha Magsi',   code: 'VIS-028', type: 'visiting', designation: 'Visiting Lecturer', maxWeekly: 15 },
+
+    // Contractual (10)
+    { email: 'kashif.panhwar@smiu.edu.pk', name: 'Mr. Kashif Panhwar', code: 'CON-007', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'iqra.bhatti@smiu.edu.pk',    name: 'Ms. Iqra Bhatti',    code: 'CON-008', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'noman.jatoi@smiu.edu.pk',    name: 'Mr. Noman Jatoi',    code: 'CON-009', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'sarah.qureshi@smiu.edu.pk',  name: 'Ms. Sarah Qureshi',  code: 'CON-010', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'umar.chandio@smiu.edu.pk',   name: 'Mr. Umar Chandio',   code: 'CON-011', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'laiba.solangi@smiu.edu.pk',  name: 'Ms. Laiba Solangi',  code: 'CON-012', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'hassan.abbasi@smiu.edu.pk',  name: 'Mr. Hassan Abbasi',  code: 'CON-013', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'zara.memon@smiu.edu.pk',     name: 'Ms. Zara Memon',     code: 'CON-014', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'fahad.talpur@smiu.edu.pk',   name: 'Mr. Fahad Talpur',   code: 'CON-015', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+    { email: 'mariam.khoso@smiu.edu.pk',   name: 'Ms. Mariam Khoso',   code: 'CON-016', type: 'contractual', designation: 'Contractual Lecturer', maxWeekly: 15 },
+  ];
+
+  // Cross-program hires (Networks/Security/Cloud/HCI/FYP specialists) are
+  // attached to whichever department their FIRST listed course belongs to —
+  // `dept` for CS-prefixed expertise, `deptSE` for SE-prefixed. This mirrors
+  // how existing faculty are department-scoped without restricting which
+  // program's sections the scheduler can actually assign them to (that's
+  // governed by FacultyCourseExpertise, not FacultyDepartment).
+  const capacityDeptByCode: Record<string, typeof dept> = {
+    'EMP-012': dept, 'EMP-013': dept, 'EMP-014': dept, 'EMP-015': dept,
+    'VIS-011': deptSE, 'VIS-012': dept, 'VIS-013': deptSE, 'VIS-014': deptSE,
+    'VIS-015': dept, 'VIS-016': dept, 'VIS-017': deptSE, 'VIS-018': deptSE,
+    'VIS-019': deptSE, 'VIS-020': deptSE, 'VIS-021': dept, 'VIS-022': dept,
+    'VIS-023': dept, 'VIS-024': dept, 'VIS-025': dept, 'VIS-026': dept,
+    'VIS-027': dept, 'VIS-028': deptSE,
+    'CON-007': dept, 'CON-008': dept, 'CON-009': dept, 'CON-010': dept,
+    'CON-011': dept, 'CON-012': dept, 'CON-013': deptSE, 'CON-014': deptSE,
+    'CON-015': deptSE, 'CON-016': dept,
+  };
+
+  for (const f of capacityFacultySpecs) {
+    const user = await prisma.user.create({
+      data: { name: f.name, email: f.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+    });
+    const fac = await prisma.faculty.create({
+      data: {
+        userId:         user.userId,
+        employeeCode:   f.code,
+        fullName:       f.name,
+        designation:    f.designation,
+        facultyType:    f.type,
+        maxWeeklyHours: f.maxWeekly,
+        isActive:       true,
+      },
+    });
+    facultyIdMap.set(f.email, fac.facultyId);
+
+    await prisma.facultyDepartment.create({
+      data: { facultyId: fac.facultyId, departmentId: capacityDeptByCode[f.code].departmentId, isPrimary: true, joinedAt: new Date('2024-08-01') },
+    });
+
+    await prisma.facultyWorkloadPolicy.create({
+      data: {
+        facultyId:        fac.facultyId,
+        maxWeeklyHours:   f.maxWeekly,
+        maxCoursesPerSem: f.type === 'permanent' ? 5 : (f.type === 'visiting' ? 2 : 3),
+        contractStart:    f.type !== 'permanent' ? new Date('2024-08-01') : null,
+        contractEnd:      f.type === 'visiting'  ? new Date('2025-06-30') : null,
+        contractRef:      f.type !== 'permanent' ? `CONTRACT-${f.code}`  : null,
+      },
+    });
+  }
+  console.log(`   ${capacityFacultySpecs.length} capacity-expansion faculty created (Option B).`);
+
+  // Expertise — each targets a specific identified bottleneck.
+  const capacityExpertiseEntries: [string, string[]][] = [
+    // Permanent — Math cluster + CS-202/303 (the two screenshot violations: MATH-201, HUM-101 area)
+    ['sana.baloch@smiu.edu.pk',   ['MATH-101', 'MATH-201']],
+    // MATH-201 added as a third qualified candidate: Sana (20h cap) + Nadia
+    // Soomro (15h cap, partially claimed by her existing CS-401/CS-404
+    // expertise) sum to only 35h combined capacity against MATH-101+MATH-201's
+    // 36h combined demand — a 1h shortfall that produced exactly one
+    // FACULTY_WORKLOAD_EXCEEDED violation (Sana at 21h/20h). Farhan is
+    // already a dedicated Math specialist (permanent, 20h cap) holding only
+    // MATH-301 — ample headroom to absorb the 1h gap without creating a new
+    // bottleneck elsewhere.
+    ['farhan.qazi@smiu.edu.pk',   ['MATH-301', 'MATH-201']],
+    ['mehwish.arain@smiu.edu.pk', ['MATH-501']],
+    ['saad.leghari@smiu.edu.pk',  ['CS-202', 'CS-303']],
+
+    // Visiting — solo-course elimination (SE Foundations, FYP split, Networks/Security/Cloud/HCI cross-program, QA/Architecture/PM, Electives)
+    ['ali.samo@smiu.edu.pk',      ['SE-101', 'SE-102']],
+    ['hira.malik@smiu.edu.pk',    ['CS-701', 'CS-801']],
+    ['usama.khan@smiu.edu.pk',    ['SE-701', 'SE-801']],
+    ['sadia.rehman@smiu.edu.pk',  ['SE-503', 'CS-501']],
+    ['bilal.shaikh@smiu.edu.pk',  ['SE-603', 'CS-602']],
+    ['nimra.solangi@smiu.edu.pk', ['SE-703', 'CS-703']],
+    ['faizan.abbasi@smiu.edu.pk', ['CS-503', 'SE-404']],
+    ['amber.junejo@smiu.edu.pk',  ['SE-702', 'SE-502']],
+    ['zohaib.memon@smiu.edu.pk',  ['SE-802', 'SE-803']],
+    ['komal.chandio@smiu.edu.pk', ['SE-601', 'SE-303']],
+    ['asad.talpur@smiu.edu.pk',   ['SE-401', 'SE-604']],
+    ['rida.hussain@smiu.edu.pk',  ['CS-804', 'SE-804']],
+    // Reinforcement tier — high-demand shared/hybrid courses at exactly 2 qualified faculty
+    ['danyal.khoso@smiu.edu.pk',  ['ENG-101', 'ENG-201']],
+    ['mahnoor.brohi@smiu.edu.pk', ['ENG-401', 'HUM-601']],
+    ['haris.laghari@smiu.edu.pk', ['HUM-101', 'HUM-201']],
+    ['sana.abro@smiu.edu.pk',     ['HUM-801', 'HUM-601']],
+    ['talha.rind@smiu.edu.pk',    ['CS-302', 'CS-502']],
+    ['ayesha.magsi@smiu.edu.pk',  ['CS-802', 'CS-703']],
+
+    // Contractual — general CS/SE foundations, theory, AI, systems reinforcement
+    ['kashif.panhwar@smiu.edu.pk', ['CS-101', 'CS-201']],
+    ['iqra.bhatti@smiu.edu.pk',    ['CS-102', 'CS-301']],
+    ['noman.jatoi@smiu.edu.pk',    ['CS-401', 'CS-404']],
+    ['sarah.qureshi@smiu.edu.pk',  ['CS-504', 'CS-803']],
+    ['umar.chandio@smiu.edu.pk',   ['CS-702', 'CS-704']],
+    ['laiba.solangi@smiu.edu.pk',  ['CS-402', 'CS-601']],
+    ['hassan.abbasi@smiu.edu.pk',  ['SE-201', 'SE-202']],
+    ['zara.memon@smiu.edu.pk',     ['SE-403', 'SE-501']],
+    ['fahad.talpur@smiu.edu.pk',   ['SE-301', 'SE-602']],
+    ['mariam.khoso@smiu.edu.pk',   ['CS-705', 'SE-705']],
+  ];
+
+  for (const [email, codes] of capacityExpertiseEntries) {
+    const facultyId = fId(email);
+    for (const code of codes) {
+      const courseId = cId(code);
+      const key = `${facultyId}:${courseId}`;
+      if (!insertedExpertise.has(key)) {
+        await prisma.facultyCourseExpertise.create({ data: { facultyId, courseId } });
+        insertedExpertise.add(key);
+      }
+    }
+  }
+  console.log('   Capacity-expansion faculty-course expertise entries created.');
+
   // ── 24. Faculty Availability (ALL faculty — BSCS backfill + SE new) ─────────
   // FacultyAvailability was wiped at the top of this file but never
   // populated for BSCS — leaving it empty would mean data explicitly
@@ -1111,17 +1299,23 @@ async function main() {
   // creation loop above, not here — every faculty member gets one.)
   //
   // Only 'unavailable' rows are created — a faculty member with no row for a
-  // given slot is available by default. Periods 0/1 (08:00–11:00, 11:00–14:00)
-  // are treated as "morning-oriented", period 2 (14:00–17:00) as
-  // "evening-oriented", matching the MORNING/EVENING section shifts above.
-  const allTimeSlots = await prisma.timeSlot.findMany({ select: { slotId: true, dayOfWeek: true, slotLabel: true } });
-  const slotIdFor = (day: string, periodLabel: string): number => {
-    const found = allTimeSlots.find((s) => s.dayOfWeek === day && s.slotLabel === `${day} ${periodLabel}`);
-    if (!found) throw new Error(`Time slot not found: ${day} ${periodLabel}`);
-    return found.slotId;
+  // given slot is available by default. "Morning" (08:00-14:00) and
+  // "evening" (14:00-17:00) preserve the exact same wall-clock meaning the
+  // old 3-hour-period version used — regenerated against the new atomic
+  // grid as lists of atomic slotIds covering that same range, not guessed
+  // from old slot IDs (which no longer exist at this granularity).
+  const allTimeSlots = await prisma.timeSlot.findMany({ select: { slotId: true, dayOfWeek: true, startTime: true } });
+  const slotIdsForRange = (day: string, startHour: number, endHourExclusive: number): number[] => {
+    const found = allTimeSlots.filter((s) => {
+      if (s.dayOfWeek !== day) return false;
+      const h = s.startTime.getUTCHours();
+      return h >= startHour && h < endHourExclusive;
+    });
+    if (found.length === 0) throw new Error(`No atomic time slots found for ${day} ${startHour}:00-${endHourExclusive}:00`);
+    return found.map((s) => s.slotId);
   };
-  const morningPeriods = ['08:00–11:00', '11:00–14:00'];
-  const eveningPeriod  = '14:00–17:00';
+  const MORNING_START = 8, MORNING_END = 14; // 08:00-14:00, same range the old morningPeriods[0]+[1] covered
+  const EVENING_START = 14, EVENING_END = 17; // 14:00-17:00, same range the old eveningPeriod covered
   const allDays = ['Monday','Tuesday','Wednesday','Thursday','Friday'];
 
   type AvailabilitySpec = {
@@ -1135,19 +1329,19 @@ async function main() {
   async function applyAvailability(facultyId: number, spec: AvailabilitySpec): Promise<void> {
     const unavailable: number[] = [];
     for (const day of spec.fullDaysOff ?? []) {
-      unavailable.push(slotIdFor(day, morningPeriods[0]), slotIdFor(day, morningPeriods[1]), slotIdFor(day, eveningPeriod));
+      unavailable.push(...slotIdsForRange(day, MORNING_START, MORNING_END), ...slotIdsForRange(day, EVENING_START, EVENING_END));
     }
     for (const day of spec.morningOffDays ?? []) {
-      unavailable.push(slotIdFor(day, morningPeriods[0]), slotIdFor(day, morningPeriods[1]));
+      unavailable.push(...slotIdsForRange(day, MORNING_START, MORNING_END));
     }
     for (const day of spec.eveningOffDays ?? []) {
-      unavailable.push(slotIdFor(day, eveningPeriod));
+      unavailable.push(...slotIdsForRange(day, EVENING_START, EVENING_END));
     }
     if (spec.morningOnly) {
-      for (const day of allDays) unavailable.push(slotIdFor(day, eveningPeriod));
+      for (const day of allDays) unavailable.push(...slotIdsForRange(day, EVENING_START, EVENING_END));
     }
     if (spec.eveningOnly) {
-      for (const day of allDays) unavailable.push(slotIdFor(day, morningPeriods[0]), slotIdFor(day, morningPeriods[1]));
+      for (const day of allDays) unavailable.push(...slotIdsForRange(day, MORNING_START, MORNING_END));
     }
     const uniqueSlotIds = Array.from(new Set(unavailable));
     for (const slotId of uniqueSlotIds) {
@@ -1192,10 +1386,46 @@ async function main() {
     ['hina.panhwar@smiu.edu.pk',  {} ],  // fully flexible
   ];
 
-  for (const [email, spec] of [...bscsAvailability, ...seAvailability]) {
+  // Capacity-expansion faculty — same variety of patterns as BSCS/SE above
+  const capacityAvailability: [string, AvailabilitySpec][] = [
+    ['sana.baloch@smiu.edu.pk',    { fullDaysOff: ['Monday'] }],
+    ['farhan.qazi@smiu.edu.pk',    { morningOffDays: ['Tuesday'] }],
+    ['mehwish.arain@smiu.edu.pk',  { eveningOffDays: ['Wednesday'] }],
+    ['saad.leghari@smiu.edu.pk',   { morningOnly: true }],
+    ['ali.samo@smiu.edu.pk',       { fullDaysOff: ['Friday'] }],
+    ['hira.malik@smiu.edu.pk',     { eveningOnly: true }],
+    ['usama.khan@smiu.edu.pk',     { morningOffDays: ['Thursday'] }],
+    ['sadia.rehman@smiu.edu.pk',   { fullDaysOff: ['Wednesday'] }],
+    ['bilal.shaikh@smiu.edu.pk',   { eveningOffDays: ['Monday'] }],
+    ['nimra.solangi@smiu.edu.pk',  { morningOnly: true }],
+    ['faizan.abbasi@smiu.edu.pk',  { morningOffDays: ['Monday'] }],
+    ['amber.junejo@smiu.edu.pk',   { eveningOffDays: ['Tuesday'] }],
+    ['zohaib.memon@smiu.edu.pk',   { fullDaysOff: ['Thursday'] }],
+    ['komal.chandio@smiu.edu.pk',  {} ],
+    ['asad.talpur@smiu.edu.pk',    { eveningOnly: true }],
+    ['rida.hussain@smiu.edu.pk',   { fullDaysOff: ['Friday'] }],
+    ['danyal.khoso@smiu.edu.pk',   { morningOffDays: ['Tuesday', 'Thursday'] }],
+    ['mahnoor.brohi@smiu.edu.pk',  { eveningOffDays: ['Wednesday'] }],
+    ['haris.laghari@smiu.edu.pk',  { fullDaysOff: ['Monday'] }],
+    ['sana.abro@smiu.edu.pk',      { morningOnly: true }],
+    ['talha.rind@smiu.edu.pk',     { eveningOffDays: ['Thursday'] }],
+    ['ayesha.magsi@smiu.edu.pk',   {} ],
+    ['kashif.panhwar@smiu.edu.pk', { fullDaysOff: ['Wednesday'] }],
+    ['iqra.bhatti@smiu.edu.pk',    { morningOffDays: ['Friday'] }],
+    ['noman.jatoi@smiu.edu.pk',    { eveningOnly: true }],
+    ['sarah.qureshi@smiu.edu.pk',  { fullDaysOff: ['Tuesday'] }],
+    ['umar.chandio@smiu.edu.pk',   { morningOffDays: ['Monday'] }],
+    ['laiba.solangi@smiu.edu.pk',  { eveningOffDays: ['Friday'] }],
+    ['hassan.abbasi@smiu.edu.pk',  {} ],
+    ['zara.memon@smiu.edu.pk',     { morningOnly: true }],
+    ['fahad.talpur@smiu.edu.pk',   { fullDaysOff: ['Thursday'] }],
+    ['mariam.khoso@smiu.edu.pk',   { eveningOffDays: ['Monday'] }],
+  ];
+
+  for (const [email, spec] of [...bscsAvailability, ...seAvailability, ...capacityAvailability]) {
     await applyAvailability(fId(email), spec);
   }
-  console.log('   Faculty availability populated for all 25 faculty (BSCS backfill + SE).');
+  console.log('   Faculty availability populated for all 57 faculty (BSCS backfill + SE + capacity expansion).');
 
   // ── 26. SE Section-Course Assignments ────────────────────────────────────────
   // Same session as BSCS (one scheduling session covers the whole term,

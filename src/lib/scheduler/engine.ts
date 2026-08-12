@@ -61,35 +61,11 @@ import type {
   Chromosome,
   Gene,
   AvailabilityType,
+  EffectiveWorkload,
 } from './types';
-import { randomInt, withProbability, randomFrom, shuffleInPlace, argMin } from './utils';
+import { randomInt, withProbability, randomFrom, shuffleInPlace, argMin, isWindowCompatibleWithShift } from './utils';
 import { evaluateFitness } from './fitness';
-// TEMPORARY DEBUG IMPORT — see the instrumentation block below. Remove this
-// import along with the instrumentation once the trace is complete.
-import { checkDoubleBookings, V } from './constraints';
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// TEMPORARY DEBUG INSTRUMENTATION — trace FACULTY_DOUBLE_BOOKING origin.
-//
-// Added to determine, for one scheduler run, whether double-booking
-// violations already exist in the Generation-0 population immediately after
-// greedy/diversified construction, or are introduced later by crossover,
-// mutation, or are only first visible at fitness evaluation.
-//
-// Purely observational: reuses the real checkDoubleBookings() detection
-// logic from constraints.ts (not a reimplementation, so these counts can
-// never disagree with what fitness evaluation itself would report) and only
-// calls console.log. Does not affect chromosome construction, selection,
-// crossover, mutation, or fitness scoring in any way — every function below
-// that calls this helper is otherwise completely unmodified.
-//
-// REMOVE this block, the import above, and every debugCountFacultyDoubleBookings
-// call site once the trace is complete.
-// ═══════════════════════════════════════════════════════════════════════════════
-function debugCountFacultyDoubleBookings(chromosome: Chromosome, input: SchedulerInput): number {
-  const violations = checkDoubleBookings(chromosome, input.maps.unitMap, input.maps.slotById);
-  return violations.filter((v) => v.violationType === V.FACULTY_DOUBLE_BOOKING).length;
-}
+import { checkDoubleBookings, checkFacultyWorkloadExceeded, wouldExceedWorkload, V } from './constraints';
 
 // ── Local occupancy tracking ─────────────────────────────────────────────────
 //
@@ -110,13 +86,18 @@ interface LocalOccupancy {
   roomSlots:     Map<number, Set<number>>;
   /** sectionId → set of slotIds already assigned to this section */
   sectionSlots:  Map<number, Set<number>>;
+  /** facultyId → total minutes already committed to them in this chromosome —
+   *  tracked incrementally so scorePlacement/mutation can check the hard
+   *  maxWeeklyHours cap without rescanning the whole chromosome each time. */
+  facultyMinutes: Map<number, number>;
 }
 
 function emptyLocalOccupancy(): LocalOccupancy {
   return {
-    facultySlots:  new Map(),
-    roomSlots:     new Map(),
-    sectionSlots:  new Map(),
+    facultySlots:   new Map(),
+    roomSlots:      new Map(),
+    sectionSlots:   new Map(),
+    facultyMinutes: new Map(),
   };
 }
 
@@ -124,6 +105,28 @@ function addToSet(map: Map<number, Set<number>>, key: number, value: number): vo
   let s = map.get(key);
   if (!s) { s = new Set(); map.set(key, s); }
   s.add(value);
+}
+
+function addToMinutes(map: Map<number, number>, key: number, mins: number): void {
+  map.set(key, (map.get(key) ?? 0) + mins);
+}
+
+/**
+ * Resolves a gene's starting slotId + its unit's durationMins to the full
+ * set of atomic TimeSlot IDs it actually occupies. Every occupancy/conflict
+ * function below calls this instead of treating gene.slotId as the sole
+ * occupied slot — that assumption is exactly what the atomic-slot migration
+ * removes. Returns [slotId] as a defensive fallback if no matching
+ * CompositeWindow is found (should not happen for a validly-placed gene,
+ * but never silently drops the slot the gene actually claims).
+ */
+function resolveAtomicSlots(
+  slotId:       number,
+  durationMins: number,
+  maps:         SchedulerMaps,
+): number[] {
+  const window = maps.windowByStartAndDuration.get(`${slotId}:${durationMins}`);
+  return window ? window.atomicSlotIds : [slotId];
 }
 
 // ── Placement difficulty ─────────────────────────────────────────────────────
@@ -212,12 +215,15 @@ const CONFLICT_COST_HINT = 1;
  */
 function isFacultyAvailable(
   facultyId:              number,
-  slotId:                 number,
+  atomicSlotIds:          number[],
   facultyAvailabilityMap: Map<number, Map<number, AvailabilityType>>,
 ): boolean {
   const slotMap = facultyAvailabilityMap.get(facultyId);
   if (!slotMap) return true; // no records at all → available
-  return slotMap.get(slotId) !== 'unavailable';
+  // A window is only available if EVERY atomic slot it consumes is —
+  // a faculty member unavailable for just the middle hour of a 3-hour
+  // theory block must reject the whole window, not just that one slot.
+  return atomicSlotIds.every((id) => slotMap.get(id) !== 'unavailable');
 }
 
 /**
@@ -257,16 +263,30 @@ export function scorePlacement(
   slotId:                  number,
   occupancy:               LocalOccupancy,
   facultyAvailabilityMap:  Map<number, Map<number, AvailabilityType>>,
+  effectiveWorkload:       Map<number, EffectiveWorkload>,
+  atomicSlotIds:           number[],
 ): number {
-  const facultyConflict    = (occupancy.facultySlots.get(facultyId)?.has(slotId)) ? 1 : 0;
-  const roomConflict       = (occupancy.roomSlots.get(roomId)?.has(slotId))        ? 1 : 0;
-  const sectionConflict    = (occupancy.sectionSlots.get(unit.sectionId)?.has(slotId)) ? 1 : 0;
-  const facultyUnavailable = isFacultyAvailable(facultyId, slotId, facultyAvailabilityMap) ? 0 : 1;
+  // A window conflicts if ANY of its atomic slots is already occupied for
+  // that resource — this is the actual fix the atomic-slot migration is
+  // for: session A=[2,3,4] and session B=[3,4] must conflict even though
+  // their starting slotIds differ.
+  const facultyOccupied = occupancy.facultySlots.get(facultyId);
+  const roomOccupied     = occupancy.roomSlots.get(roomId);
+  const sectionOccupied  = occupancy.sectionSlots.get(unit.sectionId);
+
+  const facultyConflict    = (facultyOccupied  && atomicSlotIds.some((id) => facultyOccupied.has(id)))  ? 1 : 0;
+  const roomConflict       = (roomOccupied     && atomicSlotIds.some((id) => roomOccupied.has(id)))     ? 1 : 0;
+  const sectionConflict    = (sectionOccupied  && atomicSlotIds.some((id) => sectionOccupied.has(id)))  ? 1 : 0;
+  const facultyUnavailable = isFacultyAvailable(facultyId, atomicSlotIds, facultyAvailabilityMap) ? 0 : 1;
+  // Hard: would this placement push the faculty member over their configured
+  // maxWeeklyHours? respectsFacultyPolicy=false genes are exempt (admin-
+  // authorised override), matching checkFacultyWorkloadExceeded's own rule.
+  const workloadExceeded = (unit.respectsFacultyPolicy && wouldExceedWorkload(facultyId, unit.durationMins, occupancy.facultyMinutes, effectiveWorkload)) ? 1 : 0;
 
   const facultyHintMiss = (unit.hintFacultyId !== null && facultyId !== unit.hintFacultyId) ? 1 : 0;
   const roomHintMiss    = (unit.hintRoomId    !== null && roomId    !== unit.hintRoomId)    ? 1 : 0;
 
-  return (CONFLICT_COST_HARD * (facultyConflict + roomConflict + sectionConflict + facultyUnavailable))
+  return (CONFLICT_COST_HARD * (facultyConflict + roomConflict + sectionConflict + facultyUnavailable + workloadExceeded))
        + (CONFLICT_COST_HINT * (facultyHintMiss + roomHintMiss));
 }
 
@@ -323,7 +343,20 @@ export function findBestPlacement(
 
   const facultyCandidates = maps.qualifiedFaculty.get(unit.courseId)    ?? [];
   const roomCandidates    = maps.roomCandidates.get(unit.id)             ?? [];
-  const slotCandidates    = maps.slotsByDuration.get(unit.durationMins)  ?? [];
+  const allSlotCandidates = maps.slotsByDuration.get(unit.durationMins)  ?? [];
+
+  // Shift compatibility: a section's shift (MORNING/EVENING) restricts
+  // which windows are valid for it at all — this was previously unfiltered
+  // (TimeSlot itself has no shift field, and no constraint anywhere ever
+  // read section.shift during placement), which is exactly why EVENING
+  // sections could receive morning windows. Filtering here means an
+  // incompatible window is never even a candidate, for both fresh
+  // placement (createGreedyChromosome) and repair (repairChromosome calls
+  // this same function).
+  const unitSection    = maps.sectionById.get(unit.sectionId);
+  const slotCandidates = unitSection
+    ? allSlotCandidates.filter((w) => isWindowCompatibleWithShift(w, unitSection.shift))
+    : allSlotCandidates; // defensive — should never miss, mirrors other defensive lookups in this function
 
   // Guaranteed non-empty by the loader solvability check, but a defensive
   // guard produces a clear error rather than a silent bad placement.
@@ -358,30 +391,30 @@ export function findBestPlacement(
   // combination exactly as before this optimisation — scorePlacement's
   // availability term remains the deciding factor in that fallback case.
   const anyAvailableCombo = facultyCandidates.some((facultyId) =>
-    slotCandidates.some((slot) => isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap)),
+    slotCandidates.some((window) => isFacultyAvailable(facultyId, window.atomicSlotIds, maps.facultyAvailabilityMap)),
   );
 
   let bestFacultyId = shuffledFaculty[0];
   let bestRoomId    = shuffledRooms[0];
-  let bestSlotId    = shuffledSlots[0].slotId;
+  let bestSlotId    = shuffledSlots[0].atomicSlotIds[0];
   let bestScore     = Infinity;
   let attempts      = 0;
 
   outer:
   for (const facultyId of shuffledFaculty) {
     for (const roomId of shuffledRooms) {
-      for (const slot of shuffledSlots) {
-        if (anyAvailableCombo && !isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap)) {
+      for (const window of shuffledSlots) {
+        if (anyAvailableCombo && !isFacultyAvailable(facultyId, window.atomicSlotIds, maps.facultyAvailabilityMap)) {
           continue; // known-bad combination pruned before scoring — not counted as an attempt
         }
 
-        const score = scorePlacement(unit, facultyId, roomId, slot.slotId, occupancy, maps.facultyAvailabilityMap);
+        const score = scorePlacement(unit, facultyId, roomId, window.atomicSlotIds[0], occupancy, maps.facultyAvailabilityMap, maps.effectiveWorkload, window.atomicSlotIds);
 
         if (score < bestScore) {
           bestScore     = score;
           bestFacultyId = facultyId;
           bestRoomId    = roomId;
-          bestSlotId    = slot.slotId;
+          bestSlotId    = window.atomicSlotIds[0];
         }
 
         // Score 0 is optimal: conflict-free and hint-respecting. No better exists.
@@ -441,10 +474,22 @@ export function commitPlacement(
   };
 
   // Record occupancy so subsequent placements see this gene as taken.
-  // unit.sectionId is used directly — no Map lookup needed.
-  addToSet(occupancy.facultySlots,  placement.facultyId,  placement.slotId);
-  addToSet(occupancy.roomSlots,     placement.roomId,     placement.slotId);
-  addToSet(occupancy.sectionSlots,  unit.sectionId,       placement.slotId);
+  // Resolve the FULL atomic window this gene occupies — a 180-min theory
+  // placement must mark all 3 atomic slots occupied, not just the one
+  // gene.slotId stores, or a later placement could be scored as
+  // conflict-free against slots this gene actually consumes.
+  const atomicSlotIds = resolveAtomicSlots(placement.slotId, unit.durationMins, input.maps);
+  for (const atomicId of atomicSlotIds) {
+    addToSet(occupancy.facultySlots,  placement.facultyId,  atomicId);
+    addToSet(occupancy.roomSlots,     placement.roomId,     atomicId);
+    addToSet(occupancy.sectionSlots,  unit.sectionId,       atomicId);
+  }
+
+  // Only policy-respecting genes count toward the workload ceiling —
+  // mirrors checkFacultyWorkloadExceeded's own respectsFacultyPolicy rule.
+  if (unit.respectsFacultyPolicy) {
+    addToMinutes(occupancy.facultyMinutes, placement.facultyId, unit.durationMins);
+  }
 }
 
 // ── Greedy chromosome construction ────────────────────────────────────────────
@@ -666,7 +711,17 @@ export function mutateSingleGene(
 ): Gene {
   const facultyCandidates = maps.qualifiedFaculty.get(unit.courseId)    ?? [];
   const roomCandidates    = maps.roomCandidates.get(unit.id)             ?? [];
-  const slotCandidates    = maps.slotsByDuration.get(unit.durationMins)  ?? [];
+  const allSlotCandidates = maps.slotsByDuration.get(unit.durationMins)  ?? [];
+
+  // Same shift-compatibility filter as findBestPlacement — without this,
+  // mutation could move a correctly-placed EVENING section's gene into a
+  // morning window even after construction/repair got it right, exactly
+  // the same "operation introduces a problem nothing downstream catches"
+  // shape as the mutation-after-repair fix applied earlier this session.
+  const unitSection    = maps.sectionById.get(unit.sectionId);
+  const slotCandidates = unitSection
+    ? allSlotCandidates.filter((w) => isWindowCompatibleWithShift(w, unitSection.shift))
+    : allSlotCandidates;
 
   const facultyId = randomFrom(facultyCandidates);
   const roomId    = randomFrom(roomCandidates);
@@ -677,23 +732,25 @@ export function mutateSingleGene(
   //   1. Available for this faculty AND free of faculty/room/section
   //      conflicts against every other gene currently in the chromosome
   //      (occupancy is built by the caller excluding genes mutating this
-  //      pass — see mutateChromosome).
+  //      pass — see mutateChromosome) AND does not push the faculty over
+  //      their hard maxWeeklyHours cap.
   //   2. Available for this faculty (previous behaviour, unchanged).
   //   3. Full candidate pool (previous last-resort fallback, unchanged).
-  const conflictFreeSlots = slotCandidates.filter((slot) =>
-    isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap) &&
-    !occupancy.facultySlots.get(facultyId)?.has(slot.slotId) &&
-    !occupancy.roomSlots.get(roomId)?.has(slot.slotId) &&
-    !occupancy.sectionSlots.get(unit.sectionId)?.has(slot.slotId),
+  const conflictFreeSlots = slotCandidates.filter((window) =>
+    isFacultyAvailable(facultyId, window.atomicSlotIds, maps.facultyAvailabilityMap) &&
+    !window.atomicSlotIds.some((id) => occupancy.facultySlots.get(facultyId)?.has(id)) &&
+    !window.atomicSlotIds.some((id) => occupancy.roomSlots.get(roomId)?.has(id)) &&
+    !window.atomicSlotIds.some((id) => occupancy.sectionSlots.get(unit.sectionId)?.has(id)) &&
+    !(unit.respectsFacultyPolicy && wouldExceedWorkload(facultyId, unit.durationMins, occupancy.facultyMinutes, maps.effectiveWorkload)),
   );
   const availableSlots = slotCandidates.filter(
-    (slot) => isFacultyAvailable(facultyId, slot.slotId, maps.facultyAvailabilityMap),
+    (window) => isFacultyAvailable(facultyId, window.atomicSlotIds, maps.facultyAvailabilityMap),
   );
   const slotPool =
     conflictFreeSlots.length > 0 ? conflictFreeSlots :
     availableSlots.length    > 0 ? availableSlots    :
     slotCandidates;
-  const slotId = randomFrom(slotPool).slotId;
+  const slotId = randomFrom(slotPool).atomicSlotIds[0];
 
   return {
     unitId:    gene.unitId,                        // ← never changes
@@ -742,9 +799,15 @@ export function mutateChromosome(
   chromosome.forEach((gene, i) => {
     if (willMutate[i]) return; // excluded — about to be replaced
     const unit = units[i];
-    addToSet(occupancy.facultySlots, gene.facultyId, gene.slotId);
-    addToSet(occupancy.roomSlots,    gene.roomId,    gene.slotId);
-    addToSet(occupancy.sectionSlots, unit.sectionId, gene.slotId);
+    const atomicSlotIds = resolveAtomicSlots(gene.slotId, unit.durationMins, maps);
+    for (const atomicId of atomicSlotIds) {
+      addToSet(occupancy.facultySlots, gene.facultyId, atomicId);
+      addToSet(occupancy.roomSlots,    gene.roomId,    atomicId);
+      addToSet(occupancy.sectionSlots, unit.sectionId, atomicId);
+    }
+    if (unit.respectsFacultyPolicy) {
+      addToMinutes(occupancy.facultyMinutes, gene.facultyId, unit.durationMins);
+    }
   });
 
   return chromosome.map((gene, i) =>
@@ -829,19 +892,6 @@ export function createInitialPopulation(input: SchedulerInput): Population {
     population.push(createDiversifiedChromosome(input));
   }
 
-  // TEMPORARY DEBUG — Stage 1: Generation 0, immediately after construction,
-  // before any crossover or mutation has run.
-  {
-    let debugTotal = 0;
-    population.forEach((chromosome, i) => {
-      const count = debugCountFacultyDoubleBookings(chromosome, input);
-      debugTotal += count;
-      if (count > 0) {
-        console.log(`[DEBUG][Stage1:Gen0][chromosome ${i}] FACULTY_DOUBLE_BOOKING = ${count}`);
-      }
-    });
-    console.log(`[DEBUG][Stage1:Gen0] TOTAL across initial population (${population.length} chromosomes): ${debugTotal}`);
-  }
 
   return population;
 }
@@ -974,13 +1024,19 @@ export function repairChromosome(
   const { maps } = input;
   const unitMap  = maps.unitMap;
 
-  const violations = checkDoubleBookings(chromosome, unitMap, maps.slotById);
+  const doubleBookingViolations = checkDoubleBookings(chromosome, unitMap, maps.slotById, maps.windowByStartAndDuration);
+  // Workload is now a hard constraint (maxWeeklyHours may never be exceeded)
+  // and gets the same repair treatment as double-booking — detected here,
+  // fixed the same way, using the same occupancy-aware findBestPlacement.
+  const workloadViolations = checkFacultyWorkloadExceeded(chromosome, unitMap, maps.slotById, maps.effectiveWorkload);
+
   const conflictingUnitIds = new Set(
-    violations
+    [...doubleBookingViolations, ...workloadViolations]
       .filter((v) =>
         v.violationType === V.FACULTY_DOUBLE_BOOKING ||
         v.violationType === V.ROOM_DOUBLE_BOOKING ||
-        v.violationType === V.SECTION_DOUBLE_BOOKING,
+        v.violationType === V.SECTION_DOUBLE_BOOKING ||
+        v.violationType === V.FACULTY_WORKLOAD_EXCEEDED,
       )
       .map((v) => v.geneUnitId),
   );
@@ -991,19 +1047,28 @@ export function repairChromosome(
 
   // Occupancy from every NON-conflicting gene only — a conflicting gene's
   // current placement is deliberately excluded here, since it's about to
-  // be replaced and shouldn't count as "occupied" against itself.
+  // be replaced and shouldn't count as "occupied" (or as committed hours)
+  // against itself.
   const occupancy = emptyLocalOccupancy();
   for (const gene of repaired) {
     if (conflictingUnitIds.has(gene.unitId)) continue;
     const unit = unitMap.get(gene.unitId);
     if (!unit) continue;
-    addToSet(occupancy.facultySlots, gene.facultyId, gene.slotId);
-    addToSet(occupancy.roomSlots,    gene.roomId,    gene.slotId);
-    addToSet(occupancy.sectionSlots, unit.sectionId, gene.slotId);
+    const atomicSlotIds = resolveAtomicSlots(gene.slotId, unit.durationMins, maps);
+    for (const atomicId of atomicSlotIds) {
+      addToSet(occupancy.facultySlots, gene.facultyId, atomicId);
+      addToSet(occupancy.roomSlots,    gene.roomId,    atomicId);
+      addToSet(occupancy.sectionSlots, unit.sectionId, atomicId);
+    }
+    if (unit.respectsFacultyPolicy) {
+      addToMinutes(occupancy.facultyMinutes, gene.facultyId, unit.durationMins);
+    }
   }
 
   // Re-place each conflicting unit in turn — commitPlacement updates
-  // `occupancy` as it goes (see the docstring above for why this matters).
+  // `occupancy` (including facultyMinutes) as it goes, so a workload
+  // violation flagged alongside a faculty double-booking for the same
+  // person is repaired consistently rather than against a stale total.
   for (const unitId of conflictingUnitIds) {
     const unit = unitMap.get(unitId);
     if (!unit) continue; // defensive — chromosome and unitMap are built from the same units, should never miss
@@ -1027,7 +1092,19 @@ export function evolveOneGeneration(
     mutationRate,
   } = SCHEDULER_CONFIG;
 
-  const elites   = applyElitism(population, fitnesses);
+  const elites = applyElitism(population, fitnesses).map((elite) => repairChromosome(elite, input));
+  // ROOT-CAUSE FIX: elites must be repaired too. applyElitism only deep-copies
+  // the top-scoring chromosomes — it never repairs them. Every OTHER chromosome
+  // that enters a generation (offspring, below) goes through repairChromosome
+  // after crossover. Elites were the one path that never did. If the initial
+  // greedy population's construction hit findBestPlacement's iteration limit
+  // for even one unit — realistic under a tight faculty/expertise pool — that
+  // chromosome could still score well overall (few soft-constraint penalties)
+  // and be selected as an elite. From that point on it would be deep-copied
+  // generation after generation, or captured as overallBest, with its hard
+  // violations completely untouched — soft violations optimize to 0 while
+  // hard violations persist for the entire run, which is exactly the pattern
+  // observed (0 soft violations, dozens of surviving hard violations).
   const offspring: Chromosome[] = [];
   const needed   = populationSize - elitismCount;
 
@@ -1043,13 +1120,6 @@ export function evolveOneGeneration(
       ? singlePointCrossover(parentA, parentB)
       : [...parentA];
 
-    // TEMPORARY DEBUG — Stage 2: immediately after crossover, before mutation.
-    {
-      const count = debugCountFacultyDoubleBookings(child, input);
-      if (count > 0) {
-        console.log(`[DEBUG][Stage2:Gen${debugGenLabel}:offspring${i}] after crossover, FACULTY_DOUBLE_BOOKING = ${count}`);
-      }
-    }
 
     // Repair operator — fixes conflicts crossover may have introduced,
     // before mutation runs. See repairChromosome's docstring above.
@@ -1058,13 +1128,18 @@ export function evolveOneGeneration(
     // Mutation produces a new Chromosome array (mutateChromosome is pure).
     child = mutateChromosome(child, input.units, input.maps, mutationRate);
 
-    // TEMPORARY DEBUG — Stage 3: immediately after mutation.
-    {
-      const count = debugCountFacultyDoubleBookings(child, input);
-      if (count > 0) {
-        console.log(`[DEBUG][Stage3:Gen${debugGenLabel}:offspring${i}] after mutation, FACULTY_DOUBLE_BOOKING = ${count}`);
-      }
-    }
+    // Repair again after mutation. mutateSingleGene's own fallback chain
+    // (conflict-free candidates -> availability-only candidates -> any
+    // candidate) means it can and does deliberately place a gene into a
+    // slot with a known faculty/room/section/workload conflict when no
+    // better option exists for that gene in isolation — by design, the
+    // same "best effort, let repair clean it up" pattern construction
+    // uses. Without this second repair pass, a mutation-introduced
+    // conflict had no further opportunity to be resolved before this
+    // chromosome was pushed into the next generation's population — the
+    // same root-cause shape as the elitism fix above, just at a
+    // different point in the pipeline.
+    child = repairChromosome(child, input);
 
     offspring.push(child);
   }
@@ -1110,16 +1185,14 @@ export function runGA(input: SchedulerInput): EngineResult {
 
   // ── Initialise ─────────────────────────────────────────────────────────────
 
-  let population  = createInitialPopulation(input);
+  let population  = createInitialPopulation(input).map((chromosome) => repairChromosome(chromosome, input));
+  // Same root cause as the elitism fix in evolveOneGeneration: the initial
+  // (generation 0) population was never repaired at all. If overallBest is
+  // never surpassed by a later generation, it stays pinned to this
+  // unrepaired baseline for the entire run regardless of what happens
+  // afterward — repairing here closes that gap at its actual source.
   let fitnesses   = evaluatePopulation(population, input);
 
-  // TEMPORARY DEBUG — Stage 4: immediately after fitness evaluation of the
-  // initial (Generation 0) population.
-  {
-    let debugTotal = 0;
-    population.forEach((chromosome) => { debugTotal += debugCountFacultyDoubleBookings(chromosome, input); });
-    console.log(`[DEBUG][Stage4:Gen0] TOTAL FACULTY_DOUBLE_BOOKING after fitness evaluation: ${debugTotal}`);
-  }
 
   // Best score and chromosome seen across all generations.
   // Deep-copied immediately so overallBest is independent of the population array.
@@ -1160,12 +1233,6 @@ export function runGA(input: SchedulerInput): EngineResult {
     population = evolveOneGeneration(population, fitnesses, input, gen + 1);
     fitnesses  = evaluatePopulation(population, input);
 
-    // TEMPORARY DEBUG — Stage 4: immediately after fitness evaluation, this generation.
-    {
-      let debugTotal = 0;
-      population.forEach((chromosome) => { debugTotal += debugCountFacultyDoubleBookings(chromosome, input); });
-      console.log(`[DEBUG][Stage4:Gen${gen + 1}] TOTAL FACULTY_DOUBLE_BOOKING after fitness evaluation: ${debugTotal}`);
-    }
   }
 
   // ── Final detailed evaluation ───────────────────────────────────────────────

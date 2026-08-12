@@ -27,6 +27,7 @@ import type {
   Gene,
   Chromosome,
   SchedulerSlot,
+  CompositeWindow,
   SchedulableUnit,
   ViolationDetail,
   AvailabilityType,
@@ -57,11 +58,11 @@ export const V: {
   readonly ROOM_DOUBLE_BOOKING:      HardConstraintName;
   readonly SECTION_DOUBLE_BOOKING:   HardConstraintName;
   readonly FACULTY_UNAVAILABLE:      HardConstraintName;
+  readonly FACULTY_WORKLOAD_EXCEEDED: HardConstraintName;
   // Soft constraint names
   readonly PREFER_AVAILABLE_SLOT:    SoftConstraintName;
   readonly AVOID_CONSECUTIVE_FACULTY: SoftConstraintName;
   readonly AVOID_CONSECUTIVE_SECTION: SoftConstraintName;
-  readonly RESPECT_WORKLOAD_POLICY:   SoftConstraintName;
   readonly RESPECT_COURSE_CAP:        SoftConstraintName;
   readonly RESPECT_FACULTY_HINT:      SoftConstraintName;
   readonly RESPECT_ROOM_HINT:         SoftConstraintName;
@@ -71,12 +72,14 @@ export const V: {
   ROOM_DOUBLE_BOOKING:     'ROOM_DOUBLE_BOOKING',
   SECTION_DOUBLE_BOOKING:  'SECTION_DOUBLE_BOOKING',
   FACULTY_UNAVAILABLE:     'FACULTY_UNAVAILABLE',
+  // Moved from soft to hard — faculty workload is now strictly enforced
+  // (maxWeeklyHours may never be exceeded) rather than penalized-but-allowed.
+  FACULTY_WORKLOAD_EXCEEDED: 'FACULTY_WORKLOAD_EXCEEDED',
 
   // Soft — match SoftConstraintConfig.constraintName values
   PREFER_AVAILABLE_SLOT:    'prefer_available_slot',
   AVOID_CONSECUTIVE_FACULTY: 'avoid_consecutive_faculty',
   AVOID_CONSECUTIVE_SECTION: 'avoid_consecutive_section',
-  RESPECT_WORKLOAD_POLICY:   'respect_workload_policy',
   RESPECT_COURSE_CAP:        'respect_course_cap',
   RESPECT_FACULTY_HINT:      'respect_faculty_hint',
   RESPECT_ROOM_HINT:         'respect_room_hint',
@@ -147,19 +150,23 @@ function addToSetMap(map: Map<number, Set<number>>, key: number, value: number):
  * O(genes): one pass to build candidate lists per resource per slot.
  */
 export function checkDoubleBookings(
-  chromosome: Chromosome,
-  units:      Map<string, SchedulableUnit>,
-  slotById:   Map<number, SchedulerSlot>,
+  chromosome:               Chromosome,
+  units:                    Map<string, SchedulableUnit>,
+  slotById:                 Map<number, SchedulerSlot>,
+  windowByStartAndDuration: Map<string, CompositeWindow>,
 ): ViolationDetail[] {
   const violations: ViolationDetail[] = [];
 
-  // For each resource type: slotId → unitIds occupying that slot
-  const facultySlotGenes = new Map<string, string[]>(); // `${facultyId}:${slotId}` → unitIds
-  const roomSlotGenes    = new Map<string, string[]>(); // `${roomId}:${slotId}` → unitIds
-  const sectionSlotGenes = new Map<string, string[]>(); // `${sectionId}:${slotId}` → unitIds
+  // For each resource type: atomicSlotId → unitIds occupying that atomic
+  // slot. A gene is registered under EVERY atomic slot its window consumes,
+  // not just its starting slotId — this is the actual fix the atomic-slot
+  // migration is for: a 3-slot [2,3,4] gene and a 2-slot [3,4] gene must
+  // collide because they share atomic slots 3 and 4, even though their
+  // starting slotIds (2 vs 3) differ.
+  const facultySlotGenes = new Map<string, string[]>(); // `${facultyId}:${atomicSlotId}` → unitIds
+  const roomSlotGenes    = new Map<string, string[]>(); // `${roomId}:${atomicSlotId}` → unitIds
+  const sectionSlotGenes = new Map<string, string[]>(); // `${sectionId}:${atomicSlotId}` → unitIds
 
-  // unitId → gene, built once, reused below to attach a geneSnapshot to
-  // every violation this function pushes.
   const geneByUnitId = new Map<string, Gene>();
 
   for (const gene of chromosome) {
@@ -167,26 +174,30 @@ export function checkDoubleBookings(
     if (!unit) continue;
 
     geneByUnitId.set(gene.unitId, gene);
-    appendToListMap(facultySlotGenes, `${gene.facultyId}:${gene.slotId}`,   gene.unitId);
-    appendToListMap(roomSlotGenes,    `${gene.roomId}:${gene.slotId}`,       gene.unitId);
-    appendToListMap(sectionSlotGenes, `${unit.sectionId}:${gene.slotId}`,   gene.unitId);
+    const window = windowByStartAndDuration.get(`${gene.slotId}:${unit.durationMins}`);
+    const atomicSlotIds = window ? window.atomicSlotIds : [gene.slotId]; // defensive fallback
+
+    for (const atomicId of atomicSlotIds) {
+      appendToListMap(facultySlotGenes, `${gene.facultyId}:${atomicId}`, gene.unitId);
+      appendToListMap(roomSlotGenes,    `${gene.roomId}:${atomicId}`,    gene.unitId);
+      appendToListMap(sectionSlotGenes, `${unit.sectionId}:${atomicId}`, gene.unitId);
+    }
   }
 
   // Snapshot for a given unitId — IDs only, resolved to human-readable
   // names later, at read time (see the /api/constraint-violations route).
-  // Returns undefined if the gene or its unit can't be found (defensive —
-  // shouldn't happen given both maps are built from the same chromosome).
   const snapshotFor = (unitId: string): ViolationDetail['geneSnapshot'] => {
     const gene = geneByUnitId.get(unitId);
     const unit = units.get(unitId);
     if (!gene || !unit) return undefined;
     return {
-      sectionId: unit.sectionId,
-      courseId:  unit.courseId,
-      facultyId: gene.facultyId,
-      roomId:    gene.roomId,
-      slotId:    gene.slotId,
-      entryType: unit.entryType,
+      sectionId:    unit.sectionId,
+      courseId:     unit.courseId,
+      facultyId:    gene.facultyId,
+      roomId:       gene.roomId,
+      slotId:       gene.slotId,
+      entryType:    unit.entryType,
+      durationMins: unit.durationMins,
     };
   };
 
@@ -260,13 +271,17 @@ function appendToListMap(map: Map<string, string[]>, key: string, value: string)
 
 /**
  * Detect genes where the assigned faculty has availability='unavailable'
- * for the assigned slot. Returns one ViolationDetail per such gene.
- * O(genes).
+ * for ANY atomic slot the gene's window consumes — a faculty member marked
+ * unavailable for just the middle hour of a 3-hour theory block must still
+ * be flagged, not only if the starting slot itself is unavailable.
+ * Returns one ViolationDetail per such gene. O(genes).
  */
 export function checkFacultyUnavailability(
-  chromosome:             Chromosome,
-  facultyAvailabilityMap: Map<number, Map<number, AvailabilityType>>,
-  slotById:               Map<number, SchedulerSlot>,
+  chromosome:               Chromosome,
+  facultyAvailabilityMap:   Map<number, Map<number, AvailabilityType>>,
+  slotById:                 Map<number, SchedulerSlot>,
+  units:                    Map<string, SchedulableUnit>,
+  windowByStartAndDuration: Map<string, CompositeWindow>,
 ): ViolationDetail[] {
   const violations: ViolationDetail[] = [];
 
@@ -274,14 +289,19 @@ export function checkFacultyUnavailability(
     const slotMap = facultyAvailabilityMap.get(gene.facultyId);
     if (!slotMap) continue; // no availability records → treated as 'available'
 
-    const availability = slotMap.get(gene.slotId);
-    if (availability === 'unavailable') {
-      const s = slotById.get(gene.slotId);
+    const unit = units.get(gene.unitId);
+    const window = unit ? windowByStartAndDuration.get(`${gene.slotId}:${unit.durationMins}`) : undefined;
+    const atomicSlotIds = window ? window.atomicSlotIds : [gene.slotId]; // defensive fallback
+
+    const unavailableSlotId = atomicSlotIds.find((id) => slotMap.get(id) === 'unavailable');
+    if (unavailableSlotId !== undefined) {
+      const s = slotById.get(unavailableSlotId);
       violations.push({
         severity:      'hard',
         violationType: V.FACULTY_UNAVAILABLE,
-        description:   `Faculty #${gene.facultyId} is marked unavailable for slot #${gene.slotId}` +
-                       (s ? ` (${s.dayOfWeek} ${s.startTime}–${s.endTime})` : ''),
+        description:   `Faculty #${gene.facultyId} is marked unavailable for slot #${unavailableSlotId}` +
+                       (s ? ` (${s.dayOfWeek} ${s.startTime}–${s.endTime})` : '') +
+                       ` — within the placement starting at slot #${gene.slotId}`,
         geneUnitId:    gene.unitId,
       });
     }
@@ -446,7 +466,16 @@ export function checkConsecutiveSectionSessions(
  * that pushed them over, i.e. the last gene when sorted by duration desc).
  * O(genes).
  */
-export function checkWorkloadExceeded(
+/**
+ * Checks whether any faculty member's total scheduled minutes across the
+ * whole chromosome exceed their effective maxWeeklyHours. Hard constraint —
+ * a faculty member's configured cap may never be exceeded, matching the
+ * FYP requirement "Assigned weekly teaching hours <= maxWeeklyHours".
+ * Aggregates across every section/course that faculty teaches in this
+ * chromosome, not just one section, since the cap is a whole-term ceiling
+ * on the person, not a per-section rule.
+ */
+export function checkFacultyWorkloadExceeded(
   chromosome:        Chromosome,
   units:             Map<string, SchedulableUnit>,
   slotById:          Map<number, SchedulerSlot>,
@@ -461,15 +490,20 @@ export function checkWorkloadExceeded(
   for (const gene of chromosome) {
     const unit = units.get(gene.unitId);
     const slot = slotById.get(gene.slotId);
-    if (!unit || !slot) continue;
+    if (!unit || !slot) continue; // slot lookup kept as an existence/validity check on gene.slotId
 
     // Only hours from policy-respecting genes count toward the workload ceiling.
     // If respectsFacultyPolicy=false the admin authorised the overload for this
-    // specific assignment; penalising it would cause the GA to fight the override.
+    // specific assignment; blocking it would defeat the purpose of that override.
     if (!unit.respectsFacultyPolicy) continue;
 
+    // IMPORTANT: use the unit's own durationMins (its true session length —
+    // 60/120/180), NOT slot.durationMins. Under the atomic-slot architecture
+    // every TimeSlot row is exactly 60 minutes regardless of how long the
+    // session actually is — slot.durationMins would silently undercount any
+    // 120 or 180-minute session down to 60 minutes if used here.
     const prev = totalMinsByFaculty.get(gene.facultyId) ?? 0;
-    totalMinsByFaculty.set(gene.facultyId, prev + slot.durationMins);
+    totalMinsByFaculty.set(gene.facultyId, prev + unit.durationMins);
     lastGeneByFaculty.set(gene.facultyId, gene);
   }
 
@@ -480,8 +514,8 @@ export function checkWorkloadExceeded(
     if (totalHours > workload.maxWeeklyHours) {
       const lastGene = lastGeneByFaculty.get(facultyId);
       violations.push({
-        severity:      'soft',
-        violationType: V.RESPECT_WORKLOAD_POLICY,
+        severity:      'hard',
+        violationType: V.FACULTY_WORKLOAD_EXCEEDED,
         description:   `Faculty #${facultyId} is scheduled ${totalHours.toFixed(1)}h/week, ` +
                        `exceeding the ${workload.maxWeeklyHours}h limit`,
         geneUnitId:    lastGene?.unitId ?? '',
@@ -490,6 +524,27 @@ export function checkWorkloadExceeded(
   }
 
   return violations;
+}
+
+/**
+ * Lightweight, incremental check used during construction and mutation:
+ * given a faculty member's minutes already committed so far in the
+ * chromosome being built (tracked in LocalOccupancy.facultyMinutes) and the
+ * duration of a candidate placement, would adding it push them over their
+ * effective maxWeeklyHours? Deliberately does not rescan the whole
+ * chromosome — checkFacultyWorkloadExceeded is used for that, in repair
+ * and fitness evaluation.
+ */
+export function wouldExceedWorkload(
+  facultyId:         number,
+  additionalMins:    number,
+  committedMinutes:  Map<number, number>,
+  effectiveWorkload: Map<number, EffectiveWorkload>,
+): boolean {
+  const workload = effectiveWorkload.get(facultyId);
+  if (!workload) return false; // unknown faculty — let other checks handle it
+  const already = committedMinutes.get(facultyId) ?? 0;
+  return (already + additionalMins) / 60 > workload.maxWeeklyHours;
 }
 
 /**

@@ -19,7 +19,7 @@
  * each function's own comment for the exact original source.
  */
 
-import type { SchedulerSlot, RoomType, RoomTypeRequired } from './types';
+import type { SchedulerSlot, CompositeWindow, DayOfWeek, RoomType, RoomTypeRequired, Shift } from './types';
 
 // ── Time arithmetic ──────────────────────────────────────────────────────────
 
@@ -41,6 +41,81 @@ export function fromTimeDate(d: Date): string {
 export function toMins(hhmm: string): number {
   const [h, m] = hhmm.split(':').map(Number);
   return h * 60 + m;
+}
+
+/**
+ * Inverse of toMins: add a number of minutes to an "HH:MM" time and return
+ * the resulting "HH:MM" string. Used to compute a TimetableEntry's true
+ * end time (start of its atomic slotId + its real session duration) — NOT
+ * the same as reading slot.endTime, which post atomic-slot-migration is
+ * always exactly 60 minutes after slot.startTime regardless of how long
+ * the actual session runs.
+ */
+export function addMinutesToTime(hhmm: string, minutesToAdd: number): string {
+  const total = toMins(hhmm) + minutesToAdd;
+  const h = Math.floor(total / 60) % 24;
+  const m = total % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * Resolves a TimetableEntry's true session duration, in minutes.
+ *
+ * Single source of truth for the fallback every consumer (API routes,
+ * reports, exports) must apply identically:
+ *   - entries written after the atomic-slot migration always have
+ *     entry.durationMins set explicitly (60/120/180) — use it directly.
+ *   - entries written before the migration have entry.durationMins = null;
+ *     for THOSE entries, slot.durationMins is still correct, because before
+ *     the migration a whole TimeSlot row genuinely was the entire session.
+ * Never conflate the two — do not fall back to slot.durationMins for a
+ * post-migration entry, and do not require durationMins to be set for a
+ * historical one.
+ */
+export function resolveSessionDurationMins(
+  entryDurationMins: number | null | undefined,
+  slotDurationMins:  number,
+): number {
+  return entryDurationMins ?? slotDurationMins;
+}
+
+/**
+ * Minute-of-day boundary between MORNING and EVENING shifts: 15:00 (3:00 PM).
+ * A window starting before this is MORNING-compatible; at or after this is
+ * EVENING-compatible. Single source of truth — isWindowCompatibleWithShift
+ * is the only function that should read this constant.
+ */
+export const EVENING_SHIFT_START_MINUTE = 15 * 60;
+
+/**
+ * Whether a composite window's start time is compatible with a section's
+ * shift. TimeSlot itself has no shift field (see loader.ts's own comment on
+ * this) — shift compatibility is a property of WHEN a window starts
+ * relative to EVENING_SHIFT_START_MINUTE, not of the TimeSlot rows
+ * themselves, so this stays a pure function over a window rather than a
+ * stored/precomputed relationship.
+ */
+export function isWindowCompatibleWithShift(
+  window: { startTime: string },
+  shift:  Shift,
+): boolean {
+  const startMinute = toMins(window.startTime);
+  return shift === 'EVENING'
+    ? startMinute >= EVENING_SHIFT_START_MINUTE
+    : startMinute <  EVENING_SHIFT_START_MINUTE;
+}
+
+/**
+ * Date-object variant of addMinutesToTime, for routes that pass through
+ * raw @db.Time(0) Date objects rather than converting to "HH:MM" strings
+ * (constraint_violations_route.ts does this; timetable_entries_route.ts
+ * and export_timetable_route.ts convert to strings instead — both
+ * conventions exist in the codebase, this helper serves the Date one).
+ */
+export function addMinutesToDate(d: Date, minutesToAdd: number): Date {
+  const result = new Date(d.getTime());
+  result.setUTCMinutes(result.getUTCMinutes() + minutesToAdd);
+  return result;
 }
 
 /**
@@ -247,4 +322,87 @@ export function getEntryTypesForCourse(courseType: string): {
     case 'short_course':   return { required: ['theory'],        optional: [] };
     default:               return { required: ['theory'],        optional: [] };
   }
+}
+
+// ── Composite window construction ────────────────────────────────────────────
+
+/**
+ * Builds valid placement windows from consecutive same-day atomic TimeSlots,
+ * for every size in WINDOW_SIZES (2 through 6 atomic 30-min slots — i.e.
+ * 60/90/120/150/180 minutes).
+ *
+ * Extracted from loader.ts's loadSchedulerData, where this exact algorithm
+ * used to live inline. preRunValidator.ts previously had its own, separate,
+ * much simpler (and stale) time-slot check — comparing required durations
+ * directly against raw TimeSlot.durationMins values, which only worked
+ * before the atomic-slot migration, when one TimeSlot row genuinely was one
+ * session. That direct-match check could never succeed once every active
+ * TimeSlot became a uniform 30-minute atomic row: no row's own durationMins
+ * is ever 60, 90, 120, 150, or 180 — those only exist as composite windows
+ * built from several consecutive rows. This function is now the single
+ * shared source of truth both loader.ts and preRunValidator.ts call, so the
+ * two can't silently drift apart the way they just did — the same
+ * consolidation this file's own Milestone 5 cleanup note above already
+ * did once for roomTypeMatches/getEntryTypesForCourse.
+ *
+ * Algorithm (unchanged from its original inline form): group atomic slots
+ * by day, sort by startMinute, then for each window size slide across each
+ * day's sorted list, keeping only runs where every consecutive pair is
+ * exactly back-to-back (slots[i+1].startMinute === slots[i].endMinute). A
+ * gap (e.g. an inactive slot) or a day boundary breaks the run and no
+ * window is produced spanning it. Each window's durationMins is computed
+ * by summing the actual slot durations in the run, not by assuming any
+ * fixed atomic size — so this function works correctly regardless of
+ * whether the atomic grid is 30, 60, or any other minute size.
+ */
+export function buildCompositeWindows(slots: SchedulerSlot[]): {
+  slotsByDuration:          Map<number, CompositeWindow[]>;
+  windowByStartAndDuration: Map<string, CompositeWindow>;
+} {
+  const slotsByDay = new Map<DayOfWeek, SchedulerSlot[]>();
+  for (const slot of slots) {
+    let arr = slotsByDay.get(slot.dayOfWeek);
+    if (!arr) { arr = []; slotsByDay.set(slot.dayOfWeek, arr); }
+    arr.push(slot);
+  }
+  for (const arr of slotsByDay.values()) arr.sort((a, b) => a.startMinute - b.startMinute);
+
+  const slotsByDuration = new Map<number, CompositeWindow[]>();
+  const windowByStartAndDuration = new Map<string, CompositeWindow>();
+  // 2/3/4/5/6 atomic (30-min) slots -> 60/90/120/150/180 minutes. Covers
+  // every duration CourseSessionRule.durationMins currently allows (Zod:
+  // min 30, max 300) up through 180 — the values actually in use today.
+  const WINDOW_SIZES = [2, 3, 4, 5, 6];
+
+  for (const [day, daySlots] of slotsByDay) {
+    for (const n of WINDOW_SIZES) {
+      for (let i = 0; i + n <= daySlots.length; i++) {
+        const run = daySlots.slice(i, i + n);
+        let consecutive = true;
+        for (let k = 1; k < run.length; k++) {
+          if (run[k].startMinute !== run[k - 1].endMinute) { consecutive = false; break; }
+        }
+        if (!consecutive) continue;
+
+        const durationMins = run.reduce((sum, s) => sum + (s.endMinute - s.startMinute), 0);
+        const atomicSlotIds = run.map((s) => s.slotId);
+        const window: CompositeWindow = {
+          windowId:     `${day}:${atomicSlotIds[0]}:${durationMins}`,
+          atomicSlotIds,
+          dayOfWeek:    day,
+          startTime:    run[0].startTime,
+          endTime:      run[run.length - 1].endTime,
+          durationMins,
+        };
+
+        let arr = slotsByDuration.get(durationMins);
+        if (!arr) { arr = []; slotsByDuration.set(durationMins, arr); }
+        arr.push(window);
+
+        windowByStartAndDuration.set(`${atomicSlotIds[0]}:${durationMins}`, window);
+      }
+    }
+  }
+
+  return { slotsByDuration, windowByStartAndDuration };
 }

@@ -37,7 +37,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
 import { timetableSessionParamSchema, formatZodErrors } from '@/lib/validation';
-import { fromTimeDate }              from '@/lib/scheduler/utils';
+import { fromTimeDate, addMinutesToTime, resolveSessionDurationMins } from '@/lib/scheduler/utils';
 
 // ── Day ordering ─────────────────────────────────────────────────────────────
 // Prisma sorts DayOfWeek enum values alphabetically (Friday < Monday < Saturday…).
@@ -73,10 +73,11 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       prisma.timetableEntry.findMany({
         where: { sessionId },
         select: {
-          entryId:    true,
-          sessionId:  true,
-          entryType:  true,
-          isOverride: true,
+          entryId:      true,
+          sessionId:    true,
+          entryType:    true,
+          isOverride:   true,
+          durationMins: true, // entry's own snapshotted duration — null for pre-atomic-migration entries
           section: {
             select: {
               sectionId:      true,
@@ -218,13 +219,18 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
       buildingName: e.room.building.name,
 
       // ── Time slot ─────────────────────────────────────────────────────────
+      // e.slot.slotId is the STARTING atomic slot only. e.slot.durationMins
+      // is always 60 (every atomic TimeSlot is 60 min) and is NOT this
+      // session's true length — resolveSessionDurationMins applies the
+      // correct fallback: entry.durationMins for post-migration entries,
+      // slot.durationMins only for historical (pre-migration) ones.
       slotId:      e.slot.slotId,
       dayOfWeek:   e.slot.dayOfWeek,
       // fromTimeDate converts Prisma's Date object for @db.Time(0) to "HH:MM".
       // Prisma types @db.Time(0) fields as Date in typed findMany selects — no cast needed.
       startTime:   fromTimeDate(e.slot.startTime),
-      endTime:     fromTimeDate(e.slot.endTime),
-      durationMins: e.slot.durationMins,
+      endTime:     addMinutesToTime(fromTimeDate(e.slot.startTime), resolveSessionDurationMins(e.durationMins, e.slot.durationMins)),
+      durationMins: resolveSessionDurationMins(e.durationMins, e.slot.durationMins),
 
       // ── Constraint violations on this entry ───────────────────────────────
       violations: e.constraintViolations.map((v) => ({

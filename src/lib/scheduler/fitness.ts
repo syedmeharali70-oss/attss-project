@@ -16,8 +16,8 @@
  *           − Σ (preferredSlotBonus)
  *
  * Dominance invariant preserved by SCHEDULER_CONFIG:
- *   hardViolationPenalty (400_000_000) > max possible soft total
- *   (softPenaltyScale × maxWeight × 4 × maxUnits = 1_000 × 100 × 4 × 500 = 200_000_000)
+ *   hardViolationPenalty (800_000_000) > max possible soft total
+ *   (softPenaltyScale × maxWeight × 4 × maxUnits = 1_000 × 100 × 4 × 1_000 = 400_000_000)
  *
  * Unit map passed in as a parameter (not rebuilt here) because the engine
  * constructs it once and reuses it across all fitness evaluations in a run.
@@ -38,7 +38,7 @@ import {
   checkPreferredSlots,
   checkConsecutiveFacultySessions,
   checkConsecutiveSectionSessions,
-  checkWorkloadExceeded,
+  checkFacultyWorkloadExceeded,
   checkCourseCapExceeded,
   checkHintAdherence,
 } from './constraints';
@@ -115,6 +115,7 @@ export function evaluateFitness(
     chromosome,
     unitMap,
     maps.slotById,
+    maps.windowByStartAndDuration,
   );
 
   for (const v of doubleBookingViolations) {
@@ -130,9 +131,32 @@ export function evaluateFitness(
     chromosome,
     maps.facultyAvailabilityMap,
     maps.slotById,
+    unitMap,
+    maps.windowByStartAndDuration,
   );
 
   for (const v of unavailableViolations) {
+    if (detailed) allViolations.push(v);
+    hardCount++;
+    score += hardViolationPenalty;
+  }
+
+  // ── Hard constraint 5: Faculty workload (maxWeeklyHours) exceeded ────────
+  // O(genes): total minutes accumulated per faculty in one pass. Moved from
+  // a soft, weight-gated constraint to a hard one — a faculty member's
+  // configured cap may never be exceeded, matching the requirement
+  // "assigned weekly teaching hours <= maxWeeklyHours". Always evaluated,
+  // not gated behind a configurable weight, the same way the other four
+  // hard constraints above are.
+
+  const workloadViolations = checkFacultyWorkloadExceeded(
+    chromosome,
+    unitMap,
+    maps.slotById,
+    maps.effectiveWorkload,
+  );
+
+  for (const v of workloadViolations) {
     if (detailed) allViolations.push(v);
     hardCount++;
     score += hardViolationPenalty;
@@ -183,24 +207,6 @@ export function evaluateFitness(
       if (detailed) allViolations.push(v);
       softCount++;
       score += consecutiveSectionWeight * softPenaltyScale;
-    }
-  }
-
-  // ── Soft constraint: faculty workload exceeded ───────────────────────────
-  // O(genes): total minutes accumulated per faculty in one pass.
-
-  const workloadWeight = softWeights.get(V.RESPECT_WORKLOAD_POLICY) ?? 0;
-  if (workloadWeight > 0) {
-    const workloadViolations = checkWorkloadExceeded(
-      chromosome,
-      unitMap,
-      maps.slotById,
-      maps.effectiveWorkload,
-    );
-    for (const v of workloadViolations) {
-      if (detailed) allViolations.push(v);
-      softCount++;
-      score += workloadWeight * softPenaltyScale;
     }
   }
 

@@ -79,7 +79,12 @@ function isPrismaKnownError(err: unknown): err is { code: string; meta?: unknown
  * The minimal set of fields read from TimetableEntry for the snapshot.
  * FK-only — no joined display names, matching the architecture decision
  * documented in Phase 27 design (normalised storage, ON DELETE RESTRICT
- * on dimension FKs makes denormalisation unnecessary).
+ * on dimension FKs makes denormalisation unnecessary). durationMins is an
+ * exception worth explaining: it is not a joined display label (like a
+ * faculty name or course title would be) — it is the session's own true
+ * duration, semantically owned by this row, and copying it here is exactly
+ * what "snapshot" means for this table (see TimetableEntry.durationMins'
+ * schema comment for the same reasoning at the source).
  */
 interface EntrySnapshot {
   entryId:         number;
@@ -91,6 +96,7 @@ interface EntrySnapshot {
   entryType:       EntryType;
   isOverride:      boolean;
   isManuallyEdited: boolean;
+  durationMins:    number | null; // snapshotted true session duration — see schema comment
 }
 
 // ── Service ───────────────────────────────────────────────────────────────────
@@ -174,6 +180,7 @@ export async function createVersion(
           entryType:        true,
           isOverride:       true,
           isManuallyEdited: true,
+          durationMins:     true,
         },
         // No orderBy — snapshot correctness does not depend on insertion
         // order. TimetableVersionEntry rows are indexed by versionId and
@@ -241,6 +248,7 @@ export async function createVersion(
           entryType:       e.entryType,
           isOverride:      e.isOverride,
           isManuallyEdited: e.isManuallyEdited,
+          durationMins:    e.durationMins,
         })),
       });
 

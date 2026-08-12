@@ -714,6 +714,20 @@ model TimetableEntry {
   entryType        EntryType @default(theory) @map("entry_type")
   isOverride       Boolean   @default(false) @map("is_override")
   isManuallyEdited Boolean   @default(false) @map("is_manually_edited")
+  
+   // The TRUE duration of this teaching session in minutes (60/120/180),
+   // snapshotted from SchedulableUnit.durationMins at the moment this entry
+   // was written — NOT the same as slot.durationMins, which (post atomic-slot
+   // migration) is always 60, since slotId only stores the session's
+   // STARTING atomic slot.
+   
+   // Nullable deliberately: entries written before the atomic-slot migration
+   // have no value here, and every consumer must fall back to
+   // slot.durationMins for those — which is correct for them, since before
+   // this migration a whole TimeSlot row genuinely WAS the entire session.
+   // New entries (written by the current writer.ts) always populate this.
+   
+  durationMins     Int?      @map("duration_mins")
 
   session              SchedulingSession     @relation(fields: [sessionId], references: [sessionId])
   section              Section               @relation(fields: [sectionId], references: [sectionId])
@@ -922,6 +936,14 @@ model TimetableVersionEntry {
   entryType        EntryType @map("entry_type")
   isOverride       Boolean   @map("is_override")
   isManuallyEdited Boolean   @map("is_manually_edited")
+  
+   // Snapshotted true session duration, copied from TimetableEntry.durationMins
+   // at the moment this version was created — same rationale as
+  //  TimetableEntry's own field. Nullable for the same reason: versions
+   // created before this migration have no value and fall back to
+   // slot.durationMins, which was correct for them at the time.
+   
+  durationMins     Int?      @map("duration_mins")
 
   version  TimetableVersion @relation(fields: [versionId],  references: [versionId], onDelete: Cascade)
   section  Section          @relation(fields: [sectionId],  references: [sectionId])

@@ -38,10 +38,13 @@
  * tuples. The table is filtered in memory via ruleByKey after loading.
  *
  * ── Shift-based slot filtering ───────────────────────────────────────────────
- * TimeSlot has no shift field in the schema. MORNING/EVENING filtering
- * cannot be applied as a hard domain constraint. section.shift is stored
- * on SchedulerSection for the fitness function to use as a soft preference
- * (shift_alignment constraint).
+ * TimeSlot has no shift field in the schema — a window's shift compatibility
+ * is derived from its start time (see isWindowCompatibleWithShift in
+ * utils.ts), not stored on the row itself. section.shift is loaded onto
+ * SchedulerSection here and enforced as a hard filter on candidate windows
+ * in findBestPlacement and mutateSingleGene (engine.ts) — an EVENING
+ * section's candidate windows never include a morning-starting one in the
+ * first place, rather than being scored down after the fact.
  *
  * ── Soft weight contract ─────────────────────────────────────────────────────
  * softWeights only contains constraints with isActive=true records in the DB.
@@ -64,7 +67,7 @@ import type {
   SoftConstraintName,
 } from './types';
 import { SchedulerInputError, SOFT_CONSTRAINT_NAMES } from './types';
-import { fromTimeDate, ruleKey, schedulableUnitId, roomTypeMatches, getEntryTypesForCourse, toMins } from './utils';
+import { fromTimeDate, ruleKey, schedulableUnitId, roomTypeMatches, getEntryTypesForCourse, toMins, buildCompositeWindows } from './utils';
 import {
   fetchSchedulerRawData,
   resolveEffectiveWorkload,
@@ -240,20 +243,26 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     }
   }
 
-  // ── Build slotsByDuration map ─────────────────────────────────────────────────
-  // O(slots): durationMins → SchedulerSlot[]. Precomputed so the engine can
-  // retrieve valid slots for a unit in O(1) during chromosome initialization,
-  // avoiding O(slots) scan per unit per initialization attempt.
+  // ── Build composite placement windows from atomic TimeSlots ────────────────
+  // Atomic-slot architecture: `slots` now holds only 30-minute atomic
+  // TimeSlot rows (no more whole-block or 60-minute rows). A unit needing
+  // durationMins=N*30 is placed into a "composite window" of N consecutive,
+  // same-day atomic slots, rather than a single matching-duration TimeSlot
+  // row. This is what makes 60/90/120/150/180-minute sessions all
+  // representable without ever creating overlapping TimeSlot rows in the
+  // database — including 90 minutes specifically, which a 60-minute atomic
+  // grid could never represent (90 is not divisible by 60, but is by 30).
+  //
+  // Construction itself now lives in utils.ts's buildCompositeWindows() —
+  // extracted from here so preRunValidator.ts can call the exact same
+  // logic for its own preflight duration check, instead of maintaining a
+  // second, separate implementation that can silently drift out of sync
+  // with this one (which is exactly what had happened: preRunValidator.ts
+  // was still checking raw TimeSlot.durationMins values directly, a check
+  // that can never succeed once every active TimeSlot is a uniform
+  // 30-minute atomic row).
 
-  const slotsByDuration = new Map<number, SchedulerSlot[]>();
-  for (const slot of slots) {
-    let arr = slotsByDuration.get(slot.durationMins);
-    if (!arr) {
-      arr = [];
-      slotsByDuration.set(slot.durationMins, arr);
-    }
-    arr.push(slot);
-  }
+  const { slotsByDuration, windowByStartAndDuration } = buildCompositeWindows(slots);
 
   // ── Build slotById and roomById index maps ───────────────────────────────────
 
@@ -450,6 +459,7 @@ export async function loadSchedulerData(sessionId: number): Promise<SchedulerInp
     qualifiedFaculty,
     roomCandidates,
     slotsByDuration,
+    windowByStartAndDuration,
     facultyAvailabilityMap,
     effectiveWorkload,
     softWeights,

@@ -17,7 +17,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
 import { consumerTimetableParamSchema,
          formatZodErrors }           from '@/lib/validation';
-import { fromTimeDate }              from '@/lib/scheduler/utils';
+import { fromTimeDate, addMinutesToTime, resolveSessionDurationMins } from '@/lib/scheduler/utils';
 
 // ── Day ordering ─────────────────────────────────────────────────────────────
 const DAY_ORDER: Record<string, number> = {
@@ -96,6 +96,7 @@ export async function GET(
         sessionId:  true,
         entryType:  true,
         isOverride: true,
+durationMins: true, // entry's own snapshotted duration — null for pre-atomic-migration entries
         section: {
           select: {
             sectionId:      true,
@@ -184,8 +185,8 @@ export async function GET(
         slotId:       e.slot.slotId,
         dayOfWeek:    e.slot.dayOfWeek,
         startTime:    fromTimeDate(e.slot.startTime),
-        endTime:      fromTimeDate(e.slot.endTime),
-        durationMins: e.slot.durationMins,
+        endTime:      addMinutesToTime(fromTimeDate(e.slot.startTime), resolveSessionDurationMins(e.durationMins, e.slot.durationMins)),
+        durationMins: resolveSessionDurationMins(e.durationMins, e.slot.durationMins),
       }))
       .sort((a, b) => {
         const dayDiff = (DAY_ORDER[a.dayOfWeek] ?? 9) - (DAY_ORDER[b.dayOfWeek] ?? 9);

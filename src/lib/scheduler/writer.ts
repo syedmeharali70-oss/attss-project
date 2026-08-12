@@ -303,14 +303,19 @@ async function writeTimetableEntries(
   );
 
   type EntryPayload = {
-    sessionId:  number;
-    sectionId:  number;
-    courseId:   number;
-    facultyId:  number;
-    roomId:     number;
-    slotId:     number;
-    entryType:  EntryType;
-    isOverride: boolean;
+    sessionId:    number;
+    sectionId:    number;
+    courseId:     number;
+    facultyId:    number;
+    roomId:       number;
+    slotId:       number;
+    entryType:    EntryType;
+    isOverride:   boolean;
+    // Snapshot of the TRUE session duration at write time — see the schema
+    // comment on TimetableEntry.durationMins. slotId alone (the starting
+    // atomic slot) is no longer sufficient for a consumer to know how long
+    // this session actually runs.
+    durationMins: number;
   };
 
   // Build payloads in chromosome order, skipping genes with no resolvable
@@ -328,13 +333,14 @@ async function writeTimetableEntries(
     geneIndices.push(i);
     payloads.push({
       sessionId,
-      sectionId:  unit.sectionId,
-      courseId:   unit.courseId,
-      facultyId:  gene.facultyId,
-      roomId:     gene.roomId,
-      slotId:     gene.slotId,
-      entryType:  unit.entryType,
-      isOverride: hardViolatingUnitIds.has(gene.unitId),
+      sectionId:    unit.sectionId,
+      courseId:     unit.courseId,
+      facultyId:    gene.facultyId,
+      roomId:       gene.roomId,
+      slotId:       gene.slotId,
+      entryType:    unit.entryType,
+      isOverride:   hardViolatingUnitIds.has(gene.unitId),
+      durationMins: unit.durationMins,
     });
   }
 

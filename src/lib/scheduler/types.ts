@@ -42,7 +42,6 @@ export const SOFT_CONSTRAINT_NAMES = [
   'prefer_available_slot',
   'avoid_consecutive_faculty',
   'avoid_consecutive_section',
-  'respect_workload_policy',
   'respect_course_cap',
   'respect_faculty_hint',
   'respect_room_hint',
@@ -63,6 +62,7 @@ export type HardConstraintName =
   | 'ROOM_DOUBLE_BOOKING'
   | 'SECTION_DOUBLE_BOOKING'
   | 'FACULTY_UNAVAILABLE'
+  | 'FACULTY_WORKLOAD_EXCEEDED'
   | 'INVALID_GENE';
 
 /**
@@ -81,7 +81,15 @@ export interface SchedulerSection {
   curriculumId:    number;
   semesterNumber:  number;
   enrollmentCount: number;
-  /** Used by the shift_alignment soft constraint in fitness.ts. */
+  /**
+   * Used by isWindowCompatibleWithShift (utils.ts) to filter candidate
+   * windows during placement — a section's shift restricts which windows
+   * are valid for it at all, enforced in findBestPlacement and
+   * mutateSingleGene. (Previously referenced here as feeding a
+   * "shift_alignment soft constraint" — that was never actually
+   * implemented anywhere; this comment now reflects what actually reads
+   * this field.)
+   */
   shift:           Shift;
   isActive:        boolean;
 }
@@ -136,6 +144,31 @@ export interface SchedulerSlot {
   durationMins: number;
   isActive:     boolean;
 }
+
+/**
+ * A placement window built from one or more consecutive atomic TimeSlots on
+ * the same day, whose combined span exactly equals a SchedulableUnit's
+ * durationMins. Replaces the old assumption that one gene = one TimeSlot row.
+ *
+ * A gene's own slotId is the FIRST atomic slot in the window — atomicSlotIds
+ * carries the full set that must be marked occupied by commitPlacement and
+ * checked by every conflict function (checkDoubleBookings,
+ * checkFacultyUnavailability, scorePlacement, mutateSingleGene).
+ */
+export interface CompositeWindow {
+  /** Synthetic key: `${dayOfWeek}:${atomicSlotIds[0]}:${durationMins}` — unique per window. */
+  windowId:      string;
+  /** Ordered, consecutive atomic TimeSlot IDs this window consumes. Length = durationMins / 60. */
+  atomicSlotIds: number[];
+  dayOfWeek:     DayOfWeek;
+  /** Window's own start — equals its first atomic slot's startTime. */
+  startTime:     string;
+  /** Window's own end — equals its last atomic slot's endTime. */
+  endTime:       string;
+  /** Sum of constituent atomic slot durations — always 60, 120, or 180 by construction. */
+  durationMins:  number;
+}
+
 
 /** Resolved effective workload constraints for one faculty member. */
 export interface EffectiveWorkload {
@@ -217,11 +250,15 @@ export interface SchedulerMaps {
   roomCandidates: Map<string, number[]>;
 
   /**
-   * durationMins → active SchedulerSlots of exactly that duration.
-   * Precomputed to avoid O(slots) scan per unit during chromosome initialization.
-   * O(1) lookup: "which slots match the duration required by unit U?"
+   * durationMins → active CompositeWindows of exactly that duration, each
+   * built from consecutive same-day atomic TimeSlots (see CompositeWindow).
+   * Precomputed so the engine can retrieve valid placement windows for a
+   * unit in O(1), same call shape as the old exact-duration TimeSlot lookup
+   * it replaces — a unit needing 180min now gets 3-atomic-slot windows
+   * instead of whole 180min TimeSlot rows.
+   * O(1) lookup: "which windows match the duration required by unit U?"
    */
-  slotsByDuration: Map<number, SchedulerSlot[]>;
+  slotsByDuration: Map<number, CompositeWindow[]>;
 
   /**
    * facultyId → Map<slotId, AvailabilityType>.
@@ -250,6 +287,17 @@ export interface SchedulerMaps {
    * All active slots indexed for O(1) lookup during fitness evaluation.
    */
   slotById: Map<number, SchedulerSlot>;
+
+  /**
+   * `${startAtomicSlotId}:${durationMins}` → CompositeWindow.
+   * A Gene stores only its starting atomic slotId (the existing Gene shape
+   * is unchanged) — every function that needs the FULL set of atomic slots
+   * a gene occupies (checkDoubleBookings, checkFacultyUnavailability,
+   * scorePlacement, commitPlacement, mutation, repair) resolves it here via
+   * the gene's slotId plus its unit's durationMins. O(1), avoids re-deriving
+   * consecutive-slot windows at conflict-check time.
+   */
+  windowByStartAndDuration: Map<string, CompositeWindow>;
 
   /**
    * sectionId → SchedulerSection (enrollmentCount, shift, curriculumId).
@@ -387,6 +435,19 @@ export interface ViolationDetail {
     roomId:    number;
     slotId:    number;
     entryType: EntryType;
+    /**
+     * The session's true duration in minutes (60/120/180), captured at
+     * violation-detection time — added so a violation can still show the
+     * correct session interval even if its TimetableEntry (and therefore
+     * TimetableEntry.durationMins) is later deleted, which is exactly the
+     * scenario this snapshot exists for in the first place.
+     *
+     * Optional for backward compatibility: snapshots captured before this
+     * field existed simply won't have it. Every consumer must fall back to
+     * slot.durationMins for those — see resolveSessionDurationMins in
+     * utils.ts, the same fallback pattern TimetableEntry.durationMins uses.
+     */
+    durationMins?: number;
   };
 }
 

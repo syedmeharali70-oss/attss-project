@@ -57,9 +57,9 @@
 
 import { prisma } from '@/lib/prisma';
 import { resolveEffectiveWorkload, resolveQualifiedFaculty } from './dataGateway';
-import { roomTypeMatches, getEntryTypesForCourse, ruleKey } from '../utils';
+import { roomTypeMatches, getEntryTypesForCourse, ruleKey, buildCompositeWindows, fromTimeDate, toMins } from '../utils';
 import type { PlanningReport, PlanningIssue } from './plannerTypes';
-import type { RoomTypeRequired } from '../types';
+import type { RoomTypeRequired, SchedulerSlot } from '../types';
 
 // roomTypeMatches, getEntryTypesForCourse, and ruleKey are now imported from
 // ../utils (Milestone 5 cleanup) — the same shared module loader.ts uses.
@@ -313,7 +313,7 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
     }),
     prisma.timeSlot.findMany({
       where:  { isActive: true },
-      select: { slotId: true, durationMins: true },
+      select: { slotId: true, dayOfWeek: true, startTime: true, endTime: true, durationMins: true },
     }),
   ]);
 
@@ -490,9 +490,50 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
     issues.push({
       severity:            'warning',
       category:            'faculty',
-      message:             `${overloadedFaculty.length} faculty member(s) already exceed their weekly hour cap based on current assignments.`,
-      suggestedAction:     'Review workload distribution — the GA will still attempt to respect this as a soft constraint.',
+      message:             `${overloadedFaculty.length} faculty member(s) already exceed their weekly hour cap based on current assignment hints.`,
+      suggestedAction:     'Faculty workload is now a hard constraint — the GA will move sessions away from these faculty members where a qualified alternative exists, rather than allow the overload.',
       affectedEntityCount: overloadedFaculty.length,
+    });
+  }
+
+  // ── Check: aggregate faculty capacity vs total required teaching hours ─────
+  // Distinct from the per-faculty check above, which only looks at faculty
+  // members who already have an assignment hint. This checks whether the
+  // dataset is mathematically schedulable at all under the hard workload
+  // cap, regardless of which specific faculty ends up assigned — total
+  // required minutes across every section-course pair that must be
+  // scheduled, versus total available capacity across every active,
+  // non-contract-expired faculty member. If required exceeds available,
+  // no algorithm can produce a fully workload-compliant timetable, and
+  // that needs to be surfaced before a run, not discovered as an
+  // unexplained stuck GA.
+  let totalRequiredMinutes = 0;
+  for (const pair of requiredPairs) {
+    const course = courseMap.get(pair.courseId);
+    if (!course) continue;
+    const { required } = getEntryTypesForCourse(course.courseType);
+    for (const entryType of required) {
+      const rule = ruleLookup.get(ruleKey(course.courseType, course.creditTheory, course.creditLab, entryType));
+      if (!rule) continue;
+      totalRequiredMinutes += rule.sessionsPerWeek * rule.durationMins;
+    }
+  }
+  let totalAvailableMinutes = 0;
+  for (const workload of effectiveWorkload.values()) {
+    if (workload.contractExpired) continue;
+    totalAvailableMinutes += workload.maxWeeklyHours * 60;
+  }
+  const requiredHours  = totalRequiredMinutes / 60;
+  const availableHours = totalAvailableMinutes / 60;
+  if (requiredHours > availableHours) {
+    issues.push({
+      severity:            'error',
+      category:            'faculty',
+      message:             `Total required teaching hours (${requiredHours.toFixed(0)}h/week) exceed total available faculty capacity ` +
+                            `(${availableHours.toFixed(0)}h/week) by ${(requiredHours - availableHours).toFixed(0)}h. ` +
+                            `With workload now a hard constraint, no assignment of the current sections to the current faculty pool can avoid a workload violation somewhere.`,
+      suggestedAction:     'Add faculty capacity (more faculty, or raise maxWeeklyHours for existing faculty) or reduce the number of sections/courses before running — this is a data limitation the algorithm cannot resolve on its own.',
+      affectedEntityCount: requiredPairs.length,
     });
   }
 
@@ -540,6 +581,14 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
   }
 
   // ── Check: time slots ──────────────────────────────────────────────────────
+  // Fixed: this used to check required durations directly against raw
+  // TimeSlot.durationMins values — correct before the atomic-slot
+  // migration, when one TimeSlot row was one whole session, but never
+  // correct since, because every active TimeSlot is now a uniform 30-min
+  // atomic row and no row's own durationMins is ever 60/90/120/150/180.
+  // Those only exist as composite windows built from consecutive atomic
+  // rows — exactly what buildCompositeWindows (shared with loader.ts, so
+  // this can't drift out of sync with it again) computes below.
   const durationsNeeded = new Set<number>();
   for (const pair of requiredPairs) {
     const course = courseMap.get(pair.courseId);
@@ -550,8 +599,22 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
       if (rule) durationsNeeded.add(rule.durationMins);
     }
   }
-  const slotDurations = new Set(allSlots.map((s) => s.durationMins));
-  const unmatchedDurations = Array.from(durationsNeeded).filter((d) => !slotDurations.has(d));
+  const schedulerSlots: SchedulerSlot[] = allSlots.map((s) => {
+    const startTime = fromTimeDate(s.startTime as unknown as Date);
+    const endTime   = fromTimeDate(s.endTime   as unknown as Date);
+    return {
+      slotId:       s.slotId,
+      dayOfWeek:    s.dayOfWeek as SchedulerSlot['dayOfWeek'],
+      startTime,
+      endTime,
+      startMinute:  toMins(startTime),
+      endMinute:    toMins(endTime),
+      durationMins: s.durationMins,
+      isActive:     true, // already filtered by the query's where clause
+    };
+  });
+  const { slotsByDuration } = buildCompositeWindows(schedulerSlots);
+  const unmatchedDurations = Array.from(durationsNeeded).filter((d) => !slotsByDuration.has(d));
   if (unmatchedDurations.length > 0) {
     issues.push({
       severity:            'blocking',

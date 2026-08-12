@@ -61,7 +61,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma }                    from '@/lib/prisma';
 import { timetableSessionParamSchema, formatZodErrors } from '@/lib/validation';
 import { ViolationSeverity }              from '@prisma/client';
-import { fromTimeDate }              from '@/lib/scheduler/utils';
+import { fromTimeDate, addMinutesToDate, resolveSessionDurationMins } from '@/lib/scheduler/utils';
 
 // ── Shared normalised violation shape ────────────────────────────────────────
 // Both the live-table path (completed sessions) and the archive path (published
@@ -164,7 +164,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           geneSnapshot:  true,
           entry: {
             select: {
-              entryType: true,
+              entryType:    true,
+              durationMins: true, // entry's own snapshotted duration — null for pre-atomic-migration entries
               section: {
                 select: {
                   sectionId:      true,
@@ -182,9 +183,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
               },
               slot: {
                 select: {
-                  dayOfWeek: true,
-                  startTime: true,
-                  endTime:   true,
+                  dayOfWeek:    true,
+                  startTime:    true,
+                  endTime:      true,
+                  durationMins: true,
                 },
               },
             },
@@ -219,7 +221,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
               buildingCode:        v.entry.room.building.code,
               dayOfWeek:           v.entry.slot.dayOfWeek,
               startTime:           v.entry.slot.startTime,
-              endTime:             v.entry.slot.endTime,
+              endTime:             addMinutesToDate(v.entry.slot.startTime, resolveSessionDurationMins(v.entry.durationMins, v.entry.slot.durationMins)),
             }
           : null,
       }));
@@ -258,8 +260,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         ? await prisma.timetableEntry.findMany({
             where:  { entryId: { in: entryIds } },
             select: {
-              entryId:   true,
-              entryType: true,
+              entryId:      true,
+              entryType:    true,
+              durationMins: true, // entry's own snapshotted duration — null for pre-atomic-migration entries
               section: {
                 select: {
                   sectionId:      true,
@@ -277,9 +280,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
               },
               slot: {
                 select: {
-                  dayOfWeek: true,
-                  startTime: true,
-                  endTime:   true,
+                  dayOfWeek:    true,
+                  startTime:    true,
+                  endTime:      true,
+                  durationMins: true,
                 },
               },
             },
@@ -313,7 +317,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
                 buildingCode:        entry.room.building.code,
                 dayOfWeek:           entry.slot.dayOfWeek,
                 startTime:           entry.slot.startTime,
-                endTime:             entry.slot.endTime,
+                endTime:             addMinutesToDate(entry.slot.startTime, resolveSessionDurationMins(entry.durationMins, entry.slot.durationMins)),
               }
             : null,
         };
@@ -357,7 +361,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         }),
         prisma.timeSlot.findMany({
           where:  { slotId: { in: slotIds } },
-          select: { slotId: true, dayOfWeek: true, startTime: true, endTime: true },
+          select: { slotId: true, dayOfWeek: true, startTime: true, endTime: true, durationMins: true },
         }),
       ]);
 
@@ -395,7 +399,13 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
           buildingCode:        room.building.code,
           dayOfWeek:           slot.dayOfWeek,
           startTime:           slot.startTime,
-          endTime:             slot.endTime,
+          // Gap closed: geneSnapshot.durationMins now carries the true
+          // session duration for violations detected after this fix
+          // shipped. Legacy snapshots (captured before geneSnapshot had
+          // this field) fall back to slot.durationMins — correct for them,
+          // since they can only originate from before the atomic-slot
+          // migration, when a whole TimeSlot row genuinely was the session.
+          endTime:             addMinutesToDate(slot.startTime, resolveSessionDurationMins(v.geneSnapshot.durationMins, slot.durationMins)),
         };
       }
     }
