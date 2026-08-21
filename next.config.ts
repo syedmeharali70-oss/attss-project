@@ -29,7 +29,8 @@ import type { NextConfig } from 'next';
 /**
  * next.config.ts
  *
- * Security headers are set here rather than in middleware.ts because:
+ * Security headers are set here rather than in proxy.ts (formerly
+ * middleware.ts) because:
  *   - headers() applies to ALL responses (pages, API routes, static assets)
  *   - Declarative — one place to audit all security headers
  *   - No risk of missing a return path in middleware

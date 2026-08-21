@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { hashPassword } from '@/lib/auth';
+import { hashPassword, createErrorResponse } from '@/lib/auth';
 import {
   facultyCreateSchema,
   facultyUpdateSchema,
@@ -97,6 +97,15 @@ export async function GET(request: NextRequest) {
 // ==========================================
 export async function POST(request: NextRequest) {
   try {
+    // ── Auth ──────────────────────────────────────────────────────────────────
+    const role = request.headers.get('x-user-role');
+    if (role !== 'ADMIN') {
+      return NextResponse.json(
+        createErrorResponse('Access denied. Admin role required.', 403),
+        { status: 403 },
+      );
+    }
+
     const body = await request.json();
 
     const validation = facultyCreateSchema.safeParse(body);
@@ -252,6 +261,15 @@ export async function POST(request: NextRequest) {
 // ==========================================
 export async function PUT(request: NextRequest) {
   try {
+    // ── Auth ──────────────────────────────────────────────────────────────────
+    const role = request.headers.get('x-user-role');
+    if (role !== 'ADMIN') {
+      return NextResponse.json(
+        createErrorResponse('Access denied. Admin role required.', 403),
+        { status: 403 },
+      );
+    }
+
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
 
@@ -370,6 +388,15 @@ const typeChanged = data.facultyType !== undefined && data.facultyType !== exist
 // ==========================================
 export async function DELETE(request: NextRequest) {
   try {
+    // ── Auth ──────────────────────────────────────────────────────────────────
+    const role = request.headers.get('x-user-role');
+    if (role !== 'ADMIN') {
+      return NextResponse.json(
+        createErrorResponse('Access denied. Admin role required.', 403),
+        { status: 403 },
+      );
+    }
+
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
 

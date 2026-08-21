@@ -19,11 +19,12 @@ export async function GET() {
       timestamp: new Date().toISOString()
     })
   } catch (error) {
+    // Log the raw error server-side only — never return DB internals
+    // (connection strings, table/column names, driver messages) to a client.
     console.error('Database connection error:', error)
     return NextResponse.json({
       success: false,
       message: 'Database connection failed',
-      error: error instanceof Error ? error.message : 'Unknown error'
     }, { status: 500 })
   }
 }

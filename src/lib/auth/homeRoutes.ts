@@ -4,14 +4,18 @@
  * Single source of truth for the post-login home route of each role.
  *
  * Import this wherever a role-based redirect is needed:
- *   - middleware.ts        (login redirect, unauthorized redirect)
+ *   - proxy.ts             (login redirect, unauthorized redirect —
+ *                           formerly middleware.ts; renamed to get the
+ *                           Node.js runtime, see the file-level comment
+ *                           in proxy.ts)
  *   - page.tsx guards     (client-side belt-and-suspenders check)
  *   - future navigation   (breadcrumbs, "go home" links, etc.)
  *
  * Adding a new role or changing a home route requires editing only this file.
  *
- * NOTE: This module must remain free of Next.js runtime imports so it can
- * be safely imported by both middleware (Edge runtime) and client components.
+ * NOTE: This module must remain free of Next.js server-only APIs so it can
+ * be safely imported by both proxy.ts (Node.js runtime) and client
+ * components (browser). It's plain, dependency-free TypeScript on purpose.
  */
 
 // ── Role type ─────────────────────────────────────────────────────────────────

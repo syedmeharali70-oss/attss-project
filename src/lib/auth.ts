@@ -1,7 +1,17 @@
 import bcrypt from "bcryptjs";
 import { SignJWT, jwtVerify } from "jose";
 
-const JWT_SECRET = process.env.JWT_SECRET!;
+// `process.env.JWT_SECRET!` would silently coerce a missing value to the
+// literal string "undefined" once passed through TextEncoder — a fixed,
+// guessable signing key that lets anyone forge a valid session token.
+// Fail loudly at module load instead of ever accepting a weak/absent secret.
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET || JWT_SECRET.length < 32) {
+  throw new Error(
+    "JWT_SECRET environment variable is missing or shorter than 32 characters. " +
+      "Set a long, random JWT_SECRET before starting the app."
+  );
+}
 
 const secret = new TextEncoder().encode(JWT_SECRET);
 

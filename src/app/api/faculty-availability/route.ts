@@ -5,6 +5,45 @@ import {
   facultyAvailabilityUpdateSchema,
   formatZodErrors,
 } from '@/lib/validation';
+import { getOwnFacultyId } from '@/lib/get-user';
+
+// ─── Resource-level authorization ───────────────────────────────────────────
+// middleware.ts only confirms the caller is ADMIN or FACULTY (route-level).
+// It has no notion of *whose* availability is being read or written, so
+// without the check below any authenticated FACULTY user could pass an
+// arbitrary facultyId and read or overwrite another faculty member's
+// availability data (IDOR). ADMIN is unrestricted; FACULTY is confined to
+// their own facultyId, resolved server-side from the session (x-user-id),
+// never trusted from client input.
+//
+// Returns null when the caller may proceed unrestricted (ADMIN).
+// Returns a NextResponse to short-circuit the handler when the caller is
+// FACULTY and either has no linked Faculty record, or is targeting a
+// facultyId other than their own.
+async function enforceOwnFacultyIdOrAdmin(
+  request: NextRequest,
+  targetFacultyId: number | null,
+): Promise<NextResponse | null> {
+  const role = request.headers.get('x-user-role');
+  if (role === 'ADMIN') return null;
+
+  const ownFacultyId = await getOwnFacultyId(request);
+  if (ownFacultyId === null) {
+    return NextResponse.json(
+      { success: false, message: 'No faculty record linked to this account' },
+      { status: 403 }
+    );
+  }
+
+  if (targetFacultyId !== null && targetFacultyId !== ownFacultyId) {
+    return NextResponse.json(
+      { success: false, message: 'You may only access your own availability records' },
+      { status: 403 }
+    );
+  }
+
+  return null;
+}
 
 // ─── Time serialization ──────────────────────────────────────────────────────
 // @db.Time(0) fields are returned by Prisma as Date objects at runtime,
@@ -76,8 +115,24 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const requestedFacultyId = facultyIdParam !== null ? parseInt(facultyIdParam, 10) : null;
+
+    // FACULTY callers are confined to their own facultyId. If they passed a
+    // different one, 403. If they passed none at all, force the filter to
+    // their own facultyId rather than letting the query fall through to
+    // "no filter" (which would return every faculty member's availability).
+    const role = request.headers.get('x-user-role');
+    let effectiveFacultyId = requestedFacultyId;
+    if (role !== 'ADMIN') {
+      const authError = await enforceOwnFacultyIdOrAdmin(request, requestedFacultyId);
+      if (authError) return authError;
+      if (effectiveFacultyId === null) {
+        effectiveFacultyId = await getOwnFacultyId(request);
+      }
+    }
+
     const where: Record<string, unknown> = {};
-    if (facultyIdParam !== null)        where.facultyId        = parseInt(facultyIdParam, 10);
+    if (effectiveFacultyId !== null)    where.facultyId        = effectiveFacultyId;
     if (slotIdParam !== null)           where.slotId           = parseInt(slotIdParam, 10);
     if (availabilityTypeParam !== null) where.availabilityType = availabilityTypeParam;
 
@@ -142,6 +197,9 @@ export async function POST(request: NextRequest) {
     }
 
     const data = validation.data;
+
+    const authError = await enforceOwnFacultyIdOrAdmin(request, data.facultyId);
+    if (authError) return authError;
 
     // Verify faculty exists and is active
     const faculty = await prisma.faculty.findUnique({
@@ -247,6 +305,9 @@ export async function PUT(request: NextRequest) {
       );
     }
 
+    const authError = await enforceOwnFacultyIdOrAdmin(request, facultyId);
+    if (authError) return authError;
+
     const existing = await prisma.facultyAvailability.findUnique({
       where: { facultyId_slotId: { facultyId, slotId } },
     });
@@ -318,6 +379,9 @@ export async function DELETE(request: NextRequest) {
         { status: 400 }
       );
     }
+
+    const authError = await enforceOwnFacultyIdOrAdmin(request, facultyId);
+    if (authError) return authError;
 
     const existing = await prisma.facultyAvailability.findUnique({
       where: { facultyId_slotId: { facultyId, slotId } },

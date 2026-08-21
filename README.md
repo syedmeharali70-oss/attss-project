@@ -127,7 +127,7 @@ src/
 │   ├── prisma.ts         # Prisma client singleton
 │   ├── scheduler/        # Genetic Algorithm engine
 │   └── validation.ts     # Zod schemas
-└── middleware.ts          # Route protection + RBAC
+└── proxy.ts               # Route protection + RBAC (Node.js runtime; formerly middleware.ts)
 ```
 
 ---
@@ -184,8 +184,8 @@ Results are written to `TimetableEntry` and `TimetableStaging` tables, the latte
 ## Authentication
 
 - Login sets an **HttpOnly cookie** (`token`) containing a signed JWT. The cookie is never readable by JavaScript.
-- Every API request is authenticated by `middleware.ts`, which reads the cookie, verifies the JWT, and injects `x-user-id` and `x-user-role` headers for downstream route handlers.
-- Sessions last **24 hours**. Logout clears the cookie server-side.
+- Every API request is authenticated by `proxy.ts` (Node.js runtime), which reads the cookie, verifies the JWT, re-checks `User.isActive` against the database, and injects `x-user-id` and `x-user-role` headers for downstream route handlers.
+- Sessions last **24 hours**, but a deactivated account is rejected immediately on its next request — deactivation does not wait for token expiry. Logout clears the cookie server-side.
 
 ---
 

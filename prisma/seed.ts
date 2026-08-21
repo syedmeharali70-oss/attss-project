@@ -22,6 +22,40 @@ async function hash(plain: string): Promise<string> {
   return bcrypt.hash(plain, 12);
 }
 
+// ── Seed credentials ─────────────────────────────────────────────────────────
+// Overridable via env vars so this script can be pointed at a non-local
+// database without baking in a known, shared default password. This seed
+// also generates ~100 fake demo faculty/student accounts, so it remains
+// fundamentally a dev/demo tool.
+//
+// Same fail-loud pattern as JWT_SECRET in src/lib/auth.ts: a missing value
+// is fine for local dev (falls back to the known defaults, same as always),
+// but in production that fallback would mean seeding a real deployment with
+// passwords sitting in git history — so NODE_ENV === 'production' with
+// either var unset throws instead of warning-and-proceeding. Structurally
+// impossible to seed a production-pointed database with the default
+// passwords, not just discouraged.
+const isProduction = process.env.NODE_ENV === 'production';
+
+if (isProduction && (!process.env.SEED_ADMIN_PASSWORD || !process.env.SEED_FACULTY_PASSWORD)) {
+  throw new Error(
+    'SEED_ADMIN_PASSWORD and SEED_FACULTY_PASSWORD must both be set when ' +
+    'NODE_ENV=production. Refusing to seed a production-pointed database ' +
+    'with the default dev passwords.'
+  );
+}
+
+if (!isProduction && (!process.env.SEED_ADMIN_PASSWORD || !process.env.SEED_FACULTY_PASSWORD)) {
+  console.warn(
+    '⚠️  SEED_ADMIN_PASSWORD and/or SEED_FACULTY_PASSWORD are not set in the ' +
+    'environment — falling back to dev-only default passwords. Set both ' +
+    'before running this seed against anything other than a local dev database.'
+  );
+}
+
+const SEED_ADMIN_PASSWORD   = process.env.SEED_ADMIN_PASSWORD   ?? 'Admin@123';
+const SEED_FACULTY_PASSWORD = process.env.SEED_FACULTY_PASSWORD ?? 'Faculty@123';
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -65,7 +99,7 @@ async function main() {
     create: {
       name:         'System Administrator',
       email:        'admin@smiu.edu.pk',
-      passwordHash: await hash('Admin@123'),
+      passwordHash: await hash(SEED_ADMIN_PASSWORD),
       role:         'admin',
       isActive:     true,
     },
@@ -427,7 +461,7 @@ async function main() {
       data: {
         name:         f.name,
         email:        f.email,
-        passwordHash: await hash('Faculty@123'),
+        passwordHash: await hash(SEED_FACULTY_PASSWORD),
         role:         'faculty',
         isActive:     true,
       },
@@ -595,7 +629,7 @@ async function main() {
   };
   {
     const user = await prisma.user.create({
-      data: { name: engFacultySpec.name, email: engFacultySpec.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+      data: { name: engFacultySpec.name, email: engFacultySpec.email, passwordHash: await hash(SEED_FACULTY_PASSWORD), role: 'faculty', isActive: true },
     });
     const fac = await prisma.faculty.create({
       data: {
@@ -644,7 +678,7 @@ async function main() {
   };
   {
     const user = await prisma.user.create({
-      data: { name: humFacultySpec.name, email: humFacultySpec.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+      data: { name: humFacultySpec.name, email: humFacultySpec.email, passwordHash: await hash(SEED_FACULTY_PASSWORD), role: 'faculty', isActive: true },
     });
     const fac = await prisma.faculty.create({
       data: {
@@ -1019,7 +1053,7 @@ async function main() {
 
   for (const f of seFacultySpecs) {
     const user = await prisma.user.create({
-      data: { name: f.name, email: f.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+      data: { name: f.name, email: f.email, passwordHash: await hash(SEED_FACULTY_PASSWORD), role: 'faculty', isActive: true },
     });
     const fac = await prisma.faculty.create({
       data: {
@@ -1195,7 +1229,7 @@ async function main() {
 
   for (const f of capacityFacultySpecs) {
     const user = await prisma.user.create({
-      data: { name: f.name, email: f.email, passwordHash: await hash('Faculty@123'), role: 'faculty', isActive: true },
+      data: { name: f.name, email: f.email, passwordHash: await hash(SEED_FACULTY_PASSWORD), role: 'faculty', isActive: true },
     });
     const fac = await prisma.faculty.create({
       data: {
