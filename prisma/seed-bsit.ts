@@ -85,7 +85,6 @@ async function main() {
       'run prisma/seed.ts first.',
     );
   }
-  const sharedCourseMap = new Map(sharedCourses.map((c) => [c.code, c]));
 
   // ── 1. Department, Program, Curriculum ──────────────────────────────────────
   const deptIT = await prisma.department.create({

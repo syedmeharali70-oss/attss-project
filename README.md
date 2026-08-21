@@ -8,7 +8,7 @@ A full-stack web application that generates, manages, and publishes conflict-fre
 
 | Layer | Technology |
 |---|---|
-| Framework | Next.js 14 (App Router) |
+| Framework | Next.js 16 (App Router) |
 | Language | TypeScript |
 | Database | MySQL |
 | ORM | Prisma |
@@ -81,7 +81,15 @@ npx prisma db push
 npx prisma db seed
 ```
 
-This creates the default admin account and any required reference data.
+This creates the default admin account and demo data for BSCS and BSSE.
+
+An optional third program (BSIT) can be added afterward with:
+
+```bash
+npx tsx prisma/seed-bsit.ts
+```
+
+This is additive and standalone — it does not modify or remove the BSCS/BSSE data from the main seed, and can be skipped entirely if not needed.
 
 ### 7. Start the development server
 
@@ -151,13 +159,25 @@ All routes are protected by middleware. Role mismatches redirect to the user's h
 
 ## Genetic Algorithm
 
-The scheduler (`src/lib/scheduler/`) runs entirely server-side.
+The scheduler (`src/lib/scheduler/`) runs entirely server-side, operating on a 30-minute atomic time-slot grid (08:00–20:00, Mon–Sat) so that variable session durations — including 90-minute sessions — and both morning and evening class shifts are representable.
 
-- **Population size:** 30 chromosomes
-- **Max generations:** 200
-- **Hard constraints** (violations eliminate the chromosome): room conflicts, faculty double-booking, slot capacity
-- **Soft constraints** (weighted fitness penalties): faculty availability preferences, gap minimisation, room-change minimisation
-- Results are written to `TimetableEntry` and `TimetableStaging` tables for convergence tracking.
+**Hard constraints** (violations the scheduler actively repairs and eliminates where the data is mathematically feasible):
+- Faculty double-booking
+- Room double-booking
+- Section double-booking
+- Faculty unavailability
+- Faculty workload limits exceeded
+- Invalid gene placement
+
+**Soft constraints** (weighted fitness penalties guiding solution quality):
+- Preference for available time slots
+- Avoiding consecutive sessions for the same faculty
+- Avoiding consecutive sessions for the same section
+- Respecting course enrollment caps
+- Respecting faculty placement hints
+- Respecting room placement hints
+
+Results are written to `TimetableEntry` and `TimetableStaging` tables, the latter enabling per-generation convergence tracking.
 
 ---
 

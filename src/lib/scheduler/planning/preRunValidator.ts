@@ -527,7 +527,7 @@ export async function validateSessionForRun(sessionId: number): Promise<Planning
   const availableHours = totalAvailableMinutes / 60;
   if (requiredHours > availableHours) {
     issues.push({
-      severity:            'error',
+      severity:            'blocking',
       category:            'faculty',
       message:             `Total required teaching hours (${requiredHours.toFixed(0)}h/week) exceed total available faculty capacity ` +
                             `(${availableHours.toFixed(0)}h/week) by ${(requiredHours - availableHours).toFixed(0)}h. ` +

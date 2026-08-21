@@ -86,6 +86,12 @@ interface NormalisedViolation {
     roomId:    number;
     slotId:    number;
     entryType: string;
+    // Added alongside the same field on the shared geneSnapshot type in
+    // scheduler/types.ts and constraints.ts's snapshotFor(). Optional,
+    // matching the shared type exactly — older snapshots captured before
+    // this field existed simply lack it, correctly falling back to
+    // slot.durationMins via resolveSessionDurationMins below.
+    durationMins?: number;
   } | null;
   // Nullable entry context — populated from TimetableEntry for both paths.
   // null when entryId is null (P2002-skipped gene).

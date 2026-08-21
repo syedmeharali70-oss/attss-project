@@ -187,10 +187,9 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
       newValue:    patch,
     });
 
-    return NextResponse.json({
+return NextResponse.json({
       success: true,
       data: {
-        facultyId,
         contractStatus: computeContractStatus(policy.contractEnd),
         ...policy,
       },

@@ -80,7 +80,7 @@ const FACULTY_NAV: readonly NavItem[] = [
 const STUDENT_NAV: readonly NavItem[] = [
   { label: "Dashboard",    href: "/student/dashboard", icon: LayoutDashboard },
   { label: "My Timetable", href: "/timetable",         icon: Calendar        },
-  { label: "Profile",      href: "/student/profile",   icon: User            },
+//  { label: "Profile",      href: "/student/profile",   icon: User            },
 ] as const;
 
 // ── Role map ──────────────────────────────────────────────────────────────────
